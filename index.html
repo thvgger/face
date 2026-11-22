@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Face ID Prototype</title>
+  <style>
+    :root {
+      --bg: #0e1116;
+      --panel: #161b22;
+      --border: #2a313c;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --warn: #d29922;
+      --danger: #f85149;
+      --blue: #58a6ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+    .pill {
+      margin-left: auto;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: #21262d;
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--accent); }
+    .pill.err { color: var(--danger); }
+    main {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 340px;
+      gap: 16px;
+      padding: 16px 20px;
+    }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+
+    .stage {
+      position: relative;
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      align-self: start;
+      min-height: 240px;
+    }
+    .stage video, .stage canvas { display: block; width: 100%; height: auto; }
+    .stage video { transform: scaleX(-1); }
+    .stage canvas { position: absolute; inset: 0; }
+    .stage .placeholder {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      color: var(--muted);
+      text-align: center;
+      padding: 20px;
+    }
+    .fps { position: absolute; top: 8px; left: 10px; font-size: 12px; color: var(--muted); }
+    .enroll-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      display: grid;
+      place-items: center;
+      padding: 16px;
+      background: rgba(5, 7, 10, .96);
+    }
+    .enroll-screen[hidden] { display: none; }
+    .enroll-box { width: min(420px, 100%); text-align: center; }
+    .enroll-title { color: var(--muted); font-size: 13px; }
+    .enroll-screen canvas { display: block; width: min(380px, 86vw); aspect-ratio: 1; margin: 16px auto 12px; }
+    #enrollText { font-size: 20px; font-weight: 600; min-height: 1.45em; }
+    #enrollSub { color: var(--warn); font-size: 13px; min-height: 1.45em; margin-top: 4px; }
+    .enroll-actions { justify-content: center; margin-top: 18px; }
+    .enroll-actions button[hidden] { display: none; }
+
+    aside { display: flex; flex-direction: column; gap: 12px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+      color: var(--muted);
+    }
+    .row { display: flex; gap: 8px; align-items: center; }
+    input[type=text] {
+      flex: 1;
+      min-width: 0;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font: inherit;
+    }
+    button, .button {
+      background: #21262d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 11px;
+      font: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover, .button:hover { border-color: var(--muted); }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .button input { display: none; }
+    .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+
+    ul { list-style: none; margin: 0; padding: 0; }
+    .here li, .people li {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 0;
+      border-top: 1px solid var(--border);
+    }
+    .here li:first-child, .people li:first-child { border-top: 0; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+    .dot.unknown { background: var(--warn); }
+    .people .name, .here .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .people .meta, .here .meta { color: var(--muted); font-size: 12px; }
+    .people button { padding: 3px 8px; font-size: 12px; }
+    .empty { color: var(--muted); }
+
+    .log { max-height: 180px; overflow-y: auto; font-size: 12px; }
+    .log li { padding: 3px 0; color: var(--muted); }
+    .log li b { color: var(--text); font-weight: 500; }
+    .log time { font-variant-numeric: tabular-nums; margin-right: 6px; }
+
+    input[type=range] { flex: 1; }
+    label.check { display: flex; gap: 6px; align-items: center; margin-top: 8px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Face ID Prototype</h1>
+    <span class="pill" id="status">Loading models…</span>
+  </header>
+
+  <main>
+    <section class="stage" id="stage">
+      <video id="video" playsinline muted></video>
+      <canvas id="overlay"></canvas>
+      <div class="placeholder" id="placeholder">Waiting for camera…</div>
+      <div class="fps" id="fps"></div>
+    </section>
+
+    <aside>
+      <div class="card">
+        <h2>Here now</h2>
+        <ul class="here" id="here"><li class="empty">Nobody detected</li></ul>
+      </div>
+
+      <div class="card">
+        <h2>Enroll a person</h2>
+        <div class="row">
+          <input type="text" id="name" placeholder="Name" maxlength="40" autocomplete="off">
+          <button class="primary" id="enrollCam" disabled>Scan face</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label class="button" id="enrollPhotoLabel">
+            Enroll from photo…
+            <input type="file" id="enrollPhoto" accept="image/*" multiple>
+          </label>
+        </div>
+        <p class="hint" id="enrollHint">Scan face opens a circle scan: look at the camera, then roll your head slowly until the ring is complete, twice. Enrolling an existing name adds samples to that person.</p>
+      </div>
+
+      <div class="card">
+        <h2>People <span id="peopleCount"></span></h2>
+        <ul class="people" id="people"></ul>
+        <div class="row" style="margin-top:10px">
+          <button id="export">Export</button>
+          <label class="button">Import<input type="file" id="import" accept="application/json"></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Settings</h2>
+        <div class="row">
+          <span>Match threshold</span>
+          <input type="range" id="threshold" min="0.3" max="0.9" step="0.01">
+          <span id="thresholdValue"></span>
+        </div>
+        <p class="hint">Higher = stricter (fewer false matches, more "Unknown").</p>
+        <label class="check"><input type="checkbox" id="showLiveness" checked> Show liveness / anti-spoof scores</label>
+      </div>
+
+      <div class="card">
+        <h2>Activity</h2>
+        <ul class="log" id="log"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <div class="enroll-screen" id="enrollScreen" hidden>
+    <div class="enroll-box">
+      <div class="enroll-title" id="enrollTitle"></div>
+      <canvas id="enrollCanvas"></canvas>
+      <div id="enrollText"></div>
+      <div id="enrollSub"></div>
+      <div class="row enroll-actions">
+        <button id="enrollCancel">Cancel</button>
+        <button class="primary" id="enrollNext" hidden>Continue</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
