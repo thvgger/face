@@ -1,0 +1,14 @@
+{
+  "name": "faceid",
+  "version": "1.0.0",
+  "description": "Browser face recognition prototype built on @vladmandic/human",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@vladmandic/human": "^3.3.6"
+  }
+}
