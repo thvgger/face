@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Face ID Prototype</title>
+  <title>Face ID Demo</title>
   <style>
     :root {
       --bg: #0e1116;
@@ -17,6 +17,7 @@
       --blue: #58a6ff;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       background: var(--bg);
@@ -30,7 +31,14 @@
       padding: 12px 20px;
       border-bottom: 1px solid var(--border);
     }
-    header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+    .brand {
+      background: none;
+      border: 0;
+      padding: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+    }
     .pill {
       margin-left: auto;
       padding: 3px 10px;
@@ -41,14 +49,72 @@
     }
     .pill.ok { color: var(--accent); }
     .pill.err { color: var(--danger); }
-    main {
+
+    button, .button {
+      background: #21262d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 11px;
+      font: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover, .button:hover { border-color: var(--muted); }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button.danger { color: var(--danger); }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .brand:hover { border: 0; }
+    .button input { display: none; }
+    input[type=text] {
+      flex: 1;
+      min-width: 0;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font: inherit;
+    }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row.center { justify-content: center; }
+    .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+
+    /* ---------- home / register ---------- */
+    .screen { padding: 16px 20px; }
+    .hero { max-width: 620px; margin: 8vh auto 0; text-align: center; }
+    .hero.narrow { max-width: 440px; }
+    .hero h1 { font-size: 30px; line-height: 1.2; margin: 0 0 10px; }
+    .lede { color: var(--muted); font-size: 16px; margin: 0 auto 28px; max-width: 460px; }
+    .choices { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 560px) { .choices { grid-template-columns: 1fr; } }
+    .choice {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      padding: 22px 20px;
+      border-radius: 12px;
+      text-align: left;
+      white-space: normal;
+    }
+    .choice-title { font-size: 18px; font-weight: 600; }
+    .choice-sub { color: var(--muted); font-size: 13px; }
+    .choice.primary .choice-sub { color: #b7e8c0; }
+    .home-count { color: var(--muted); margin-top: 22px; }
+    .big-input { width: 100%; font-size: 18px !important; padding: 12px 14px !important; text-align: center; }
+    .register-actions { margin-top: 20px; }
+    .register-actions button { padding: 10px 16px; }
+    #registerHint { min-height: 1.45em; font-size: 13px; }
+    #registerHint.warn { color: var(--warn); }
+
+    /* ---------- admin ---------- */
+    .grid {
       display: grid;
       grid-template-columns: minmax(0, 1fr) 340px;
       gap: 16px;
-      padding: 16px 20px;
     }
-    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
     .stage {
       position: relative;
       background: #000;
@@ -71,24 +137,6 @@
       padding: 20px;
     }
     .fps { position: absolute; top: 8px; left: 10px; font-size: 12px; color: var(--muted); }
-    .enroll-screen {
-      position: fixed;
-      inset: 0;
-      z-index: 10;
-      display: grid;
-      place-items: center;
-      padding: 16px;
-      background: rgba(5, 7, 10, .96);
-    }
-    .enroll-screen[hidden] { display: none; }
-    .enroll-box { width: min(420px, 100%); text-align: center; }
-    .enroll-title { color: var(--muted); font-size: 13px; }
-    .enroll-screen canvas { display: block; width: min(380px, 86vw); aspect-ratio: 1; margin: 16px auto 12px; }
-    #enrollText { font-size: 20px; font-weight: 600; min-height: 1.45em; }
-    #enrollSub { color: var(--warn); font-size: 13px; min-height: 1.45em; margin-top: 4px; }
-    .enroll-actions { justify-content: center; margin-top: 18px; }
-    .enroll-actions button[hidden] { display: none; }
-
     aside { display: flex; flex-direction: column; gap: 12px; }
     .card {
       background: var(--panel);
@@ -104,33 +152,6 @@
       letter-spacing: .05em;
       color: var(--muted);
     }
-    .row { display: flex; gap: 8px; align-items: center; }
-    input[type=text] {
-      flex: 1;
-      min-width: 0;
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 9px;
-      font: inherit;
-    }
-    button, .button {
-      background: #21262d;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 11px;
-      font: inherit;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    button:hover, .button:hover { border-color: var(--muted); }
-    button.primary { background: #238636; border-color: #2ea043; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    .button input { display: none; }
-    .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
-
     ul { list-style: none; margin: 0; padding: 0; }
     .here li, .people li {
       display: flex;
@@ -146,88 +167,136 @@
     .people .meta, .here .meta { color: var(--muted); font-size: 12px; }
     .people button { padding: 3px 8px; font-size: 12px; }
     .empty { color: var(--muted); }
-
     .log { max-height: 180px; overflow-y: auto; font-size: 12px; }
     .log li { padding: 3px 0; color: var(--muted); }
     .log li b { color: var(--text); font-weight: 500; }
     .log time { font-variant-numeric: tabular-nums; margin-right: 6px; }
-
     input[type=range] { flex: 1; }
     label.check { display: flex; gap: 6px; align-items: center; margin-top: 8px; color: var(--muted); }
+
+    /* ---------- full-screen circle scan ---------- */
+    .scan-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      display: grid;
+      place-items: center;
+      padding: 16px;
+      background: rgba(5, 7, 10, .97);
+    }
+    .scan-box { width: min(440px, 100%); text-align: center; }
+    .scan-title { color: var(--muted); font-size: 13px; }
+    .scan-screen canvas { display: block; width: min(380px, 86vw); aspect-ratio: 1; margin: 16px auto 12px; }
+    #scanText { font-size: 22px; font-weight: 600; min-height: 1.45em; }
+    #scanSub { color: var(--muted); font-size: 14px; min-height: 1.45em; margin-top: 4px; }
+    #scanSub.warn { color: var(--warn); }
+    .scan-actions { justify-content: center; flex-wrap: wrap; margin-top: 18px; }
+    .scan-actions button { padding: 9px 14px; }
   </style>
 </head>
 <body>
   <header>
-    <h1>Face ID Prototype</h1>
+    <button class="brand" id="homeLink">Face ID</button>
     <span class="pill" id="status">Loading models…</span>
+    <button id="adminToggle">Admin</button>
   </header>
 
   <main>
-    <section class="stage" id="stage">
-      <video id="video" playsinline muted></video>
-      <canvas id="overlay"></canvas>
-      <div class="placeholder" id="placeholder">Waiting for camera…</div>
-      <div class="fps" id="fps"></div>
+    <section class="screen" id="home">
+      <div class="hero">
+        <h1>Face ID demo</h1>
+        <p class="lede">Register once. When you come back, look at the camera and it'll tell you who you are.</p>
+        <div class="choices">
+          <button class="choice primary" id="goScan" disabled>
+            <span class="choice-title">Scan my face</span>
+            <span class="choice-sub">I've registered before</span>
+          </button>
+          <button class="choice" id="goRegister" disabled>
+            <span class="choice-title">Register</span>
+            <span class="choice-sub">First time here</span>
+          </button>
+        </div>
+        <p class="home-count" id="homeCount"></p>
+      </div>
     </section>
 
-    <aside>
-      <div class="card">
-        <h2>Here now</h2>
-        <ul class="here" id="here"><li class="empty">Nobody detected</li></ul>
-      </div>
-
-      <div class="card">
-        <h2>Enroll a person</h2>
-        <div class="row">
-          <input type="text" id="name" placeholder="Name" maxlength="40" autocomplete="off">
-          <button class="primary" id="enrollCam" disabled>Scan face</button>
+    <section class="screen" id="register" hidden>
+      <form class="hero narrow" id="registerForm" autocomplete="off">
+        <h1>What's your name?</h1>
+        <p class="lede">Next you'll look at the camera and slowly roll your head in a circle, twice.</p>
+        <input type="text" class="big-input" id="regName" placeholder="Your name" maxlength="40">
+        <p class="hint" id="registerHint"></p>
+        <div class="row center register-actions">
+          <button type="button" id="registerBack">Back</button>
+          <button type="submit" class="primary" id="registerStart" disabled>Start face scan</button>
         </div>
-        <div class="row" style="margin-top:8px">
-          <label class="button" id="enrollPhotoLabel">
-            Enroll from photo…
-            <input type="file" id="enrollPhoto" accept="image/*" multiple>
-          </label>
-        </div>
-        <p class="hint" id="enrollHint">Scan face opens a circle scan: look at the camera, then roll your head slowly until the ring is complete, twice. Enrolling an existing name adds samples to that person.</p>
-      </div>
+      </form>
+    </section>
 
-      <div class="card">
-        <h2>People <span id="peopleCount"></span></h2>
-        <ul class="people" id="people"></ul>
-        <div class="row" style="margin-top:10px">
-          <button id="export">Export</button>
-          <label class="button">Import<input type="file" id="import" accept="application/json"></label>
-        </div>
-      </div>
+    <section class="screen" id="admin" hidden>
+      <div class="grid">
+        <section class="stage">
+          <video id="video" playsinline muted></video>
+          <canvas id="overlay"></canvas>
+          <div class="placeholder" id="placeholder">Waiting for camera…</div>
+          <div class="fps" id="fps"></div>
+        </section>
 
-      <div class="card">
-        <h2>Settings</h2>
-        <div class="row">
-          <span>Match threshold</span>
-          <input type="range" id="threshold" min="0.3" max="0.9" step="0.01">
-          <span id="thresholdValue"></span>
-        </div>
-        <p class="hint">Higher = stricter (fewer false matches, more "Unknown").</p>
-        <label class="check"><input type="checkbox" id="showLiveness" checked> Show liveness / anti-spoof scores</label>
-      </div>
+        <aside>
+          <div class="card">
+            <h2>Here now</h2>
+            <ul class="here" id="here"><li class="empty">Nobody detected</li></ul>
+          </div>
 
-      <div class="card">
-        <h2>Activity</h2>
-        <ul class="log" id="log"></ul>
+          <div class="card">
+            <h2>People <span id="peopleCount"></span></h2>
+            <ul class="people" id="people"></ul>
+            <div class="row" style="margin-top:10px">
+              <button id="export">Export</button>
+              <label class="button">Import<input type="file" id="import" accept="application/json"></label>
+              <button class="danger" id="removeAll" style="margin-left:auto">Remove all</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Add from photo</h2>
+            <div class="row">
+              <input type="text" id="photoName" placeholder="Name" maxlength="40" autocomplete="off">
+              <label class="button">
+                Choose photos…
+                <input type="file" id="enrollPhoto" accept="image/*" multiple>
+              </label>
+            </div>
+            <p class="hint" id="photoHint">Adds samples to the person with this name, or creates them. Camera registration works better.</p>
+          </div>
+
+          <div class="card">
+            <h2>Settings</h2>
+            <div class="row">
+              <span>Match threshold</span>
+              <input type="range" id="threshold" min="0.3" max="0.9" step="0.01">
+              <span id="thresholdValue"></span>
+            </div>
+            <p class="hint">Higher = stricter (fewer false matches, more "Unknown").</p>
+            <label class="check"><input type="checkbox" id="showLiveness" checked> Show liveness / anti-spoof scores</label>
+          </div>
+
+          <div class="card">
+            <h2>Activity</h2>
+            <ul class="log" id="log"></ul>
+          </div>
+        </aside>
       </div>
-    </aside>
+    </section>
   </main>
 
-  <div class="enroll-screen" id="enrollScreen" hidden>
-    <div class="enroll-box">
-      <div class="enroll-title" id="enrollTitle"></div>
-      <canvas id="enrollCanvas"></canvas>
-      <div id="enrollText"></div>
-      <div id="enrollSub"></div>
-      <div class="row enroll-actions">
-        <button id="enrollCancel">Cancel</button>
-        <button class="primary" id="enrollNext" hidden>Continue</button>
-      </div>
+  <div class="scan-screen" id="scanScreen" hidden>
+    <div class="scan-box">
+      <div class="scan-title" id="scanTitle"></div>
+      <canvas id="scanCanvas"></canvas>
+      <div id="scanText"></div>
+      <div id="scanSub"></div>
+      <div class="row scan-actions" id="scanActions"></div>
     </div>
   </div>
 

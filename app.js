@@ -30,6 +30,8 @@ const ARRIVE_HITS = 3;         // matches needed within ARRIVE_WINDOW_MS to coun
 const ARRIVE_WINDOW_MS = 1500;
 const LEAVE_AFTER_MS = 4000;
 const HERE_NOW_MS = 1500;
+const IDENTIFY_FRAMES = 10;    // frames averaged before deciding who someone is
+const RESULT_TIMEOUT_MS = 15000; // result screens go back home on their own, kiosk-style
 
 const $ = (id) => document.getElementById(id);
 const video = $('video');
@@ -51,12 +53,12 @@ const store = {
     try {
       localStorage.setItem(key, JSON.stringify(value));
     } catch (err) {
-      log(`Could not save: ${err.message}`);
+      log(`Could not save: ${escapeHtml(err.message)}`);
     }
   },
 };
 
-/** @type {{ id: string, name: string, samples: number[][], added: number }[]} */
+/** @type {{ id: string, name: string, samples: number[][], added: number, visits?: number, lastVisit?: number }[]} */
 let people = store.get('faceid.people', []);
 // Human normalises similarity so ~0.5+ is a match. On Human's sample photos, different people
 // peaked at 0.43; the same person across years scored 0.32-0.42, so enroll from the camera.
@@ -76,21 +78,42 @@ function savePeople() {
     }
   }
   renderPeople();
+  renderHome();
 }
 
+const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
+
+function createPerson(name, samples) {
+  const person = { id: crypto.randomUUID(), name, samples, added: Date.now(), visits: 0 };
+  people.push(person);
+  savePeople();
+  log(`Registered <b>${escapeHtml(name)}</b> (${plural(samples.length, 'sample')})`);
+  return person;
+}
+
+function addToPerson(person, samples) {
+  person.samples.push(...samples);
+  savePeople();
+  log(`Added ${plural(samples.length, 'sample')} to <b>${escapeHtml(person.name)}</b>`);
+  return person;
+}
+
+// Photo enrollment and import merge by name; camera registration goes by face instead.
 function addSamples(name, samples) {
   const existing = people.find((p) => p.name.toLowerCase() === name.toLowerCase());
-  if (existing) {
-    existing.samples.push(...samples);
-  } else {
-    people.push({ id: crypto.randomUUID(), name, samples, added: Date.now() });
-  }
+  return existing ? addToPerson(existing, samples) : createPerson(name, samples);
+}
+
+function recordVisit(person) {
+  person.visits = (person.visits || 0) + 1;
+  person.lastVisit = Date.now();
   savePeople();
-  log(`Enrolled <b>${escapeHtml(name)}</b> (+${samples.length} sample${samples.length === 1 ? '' : 's'})`);
+  log(`<b>${escapeHtml(person.name)}</b> signed in`);
 }
 
 // ---------- matching ----------
 
+// Single-frame best match, used by the live admin view.
 function identify(face) {
   if (!face.embedding?.length || !descriptors.length) return null;
   const best = human.match.find(face.embedding, descriptors);
@@ -98,13 +121,86 @@ function identify(face) {
   return { person: owners[best.index], similarity: best.similarity };
 }
 
+// Each person's best similarity to this embedding, across all of their samples.
+function scoreAll(embedding) {
+  const best = new Map();
+  for (let i = 0; i < descriptors.length; i++) {
+    const s = human.match.similarity(embedding, descriptors[i]);
+    if (!(best.get(owners[i]) >= s)) best.set(owners[i], s);
+  }
+  return best;
+}
+
+// Averages scoreAll() results over several frames, so one odd frame can't decide the answer.
+function bestOverFrames(frames) {
+  const totals = new Map();
+  for (const frame of frames) {
+    for (const [p, s] of frame) totals.set(p, (totals.get(p) || 0) + s);
+  }
+  let person = null;
+  let similarity = 0;
+  for (const [p, total] of totals) {
+    const avg = total / frames.length;
+    if (avg > similarity && people.includes(p)) {
+      person = p;
+      similarity = avg;
+    }
+  }
+  return { person: similarity >= threshold ? person : null, similarity };
+}
+
 const goodQuality = (face, minScore = MIN_FACE_SCORE) => face.score >= minScore && Math.min(face.box[2], face.box[3]) >= MIN_FACE_PX;
+const pct = (x) => `${Math.round(x * 100)}%`;
+
+// ---------- screens ----------
+
+let screen = 'home';
+let cameraOk = false;
+
+function showScreen(name) {
+  screen = name;
+  for (const el of document.querySelectorAll('.screen')) el.hidden = el.id !== name;
+  $('adminToggle').textContent = name === 'admin' ? 'Close admin' : 'Admin';
+  if (name === 'admin') presence.clear(); // presence isn't tracked while admin is closed
+  if (name === 'register') {
+    $('regName').value = '';
+    updateRegisterHint();
+    $('regName').focus();
+  }
+}
+
+$('homeLink').addEventListener('click', () => showScreen('home'));
+$('adminToggle').addEventListener('click', () => showScreen(screen === 'admin' ? 'home' : 'admin'));
+$('goScan').addEventListener('click', () => openScan('identify'));
+$('goRegister').addEventListener('click', () => showScreen('register'));
+$('registerBack').addEventListener('click', () => showScreen('home'));
+
+function renderHome() {
+  const n = people.length;
+  $('homeCount').textContent = n ? `${plural(n, 'person', 'people')} registered on this device` : 'Nobody has registered yet. Be the first.';
+}
+
+function updateRegisterHint() {
+  const name = $('regName').value.trim();
+  const hint = $('registerHint');
+  const taken = name && people.some((p) => p.name.toLowerCase() === name.toLowerCase());
+  hint.className = taken ? 'hint warn' : 'hint';
+  hint.textContent = taken ? `Someone called ${name} is already registered. If that's you, scan your face instead.` : '';
+  $('registerStart').disabled = !cameraOk || !name;
+}
+
+$('regName').addEventListener('input', updateRegisterHint);
+$('registerForm').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const name = $('regName').value.trim();
+  if (name && cameraOk) openScan('register', name);
+});
 
 // ---------- detection loop ----------
 
 // Human is not re-entrant, so all detect() calls (camera loop + photo enroll) go through one queue.
 // Per-call config overrides stick to the instance, so every caller passes its own cache setting:
-// live scanning reuses results between similar frames for speed; photos and enrollment must not
+// the live admin view reuses results between similar frames for speed; scans and photos must not
 // (a different photo, or a turned head, would otherwise get the previous embedding back).
 const CACHED = { cacheSensitivity: 0.7 };
 const UNCACHED = { cacheSensitivity: 0 };
@@ -115,19 +211,24 @@ function detect(input, overrides) {
   return run;
 }
 
-let enrollment = null;
+let scan = null;
 const presence = new Map(); // personId -> { name, hits: number[], present, lastSeen, similarity }
 let frames = 0;
 let fpsAt = performance.now();
 
+// Detection only runs while something needs it: a scan, or the live admin view.
 async function loop() {
-  if (video.readyState >= 2 && !video.paused) {
+  const live = screen === 'admin' && !scan;
+  if ((scan || live) && video.readyState >= 2 && !video.paused) {
     try {
-      const result = await detect(video, enrollment ? UNCACHED : CACHED);
-      const faces = result.face.map((face) => ({ face, match: identify(face) }));
-      draw(faces);
-      updatePresence(faces);
-      if (enrollment) onEnrollFaces(result.face);
+      const result = await detect(video, scan ? UNCACHED : CACHED);
+      if (scan) {
+        onScanFaces(result.face);
+      } else if (screen === 'admin') {
+        const faces = result.face.map((face) => ({ face, match: identify(face) }));
+        draw(faces);
+        updatePresence(faces);
+      }
       countFrame();
     } catch (err) {
       console.error(err);
@@ -169,10 +270,10 @@ function draw(faces) {
 
     const lines = [known ? known.name : 'Unknown'];
     const detail = [];
-    if (match) detail.push(`${Math.round(match.similarity * 100)}% match`);
+    if (match) detail.push(`${pct(match.similarity)} match`);
     if (!goodQuality(face)) detail.push('low quality');
-    if (showLiveness && face.real !== undefined) detail.push(`real ${Math.round(face.real * 100)}%`);
-    if (showLiveness && face.live !== undefined) detail.push(`live ${Math.round(face.live * 100)}%`);
+    if (showLiveness && face.real !== undefined) detail.push(`real ${pct(face.real)}`);
+    if (showLiveness && face.live !== undefined) detail.push(`live ${pct(face.live)}`);
     if (detail.length) lines.push(detail.join(' · '));
 
     const big = 18 * scale;
@@ -231,16 +332,20 @@ function updatePresence(faces) {
   renderHere(now, unknown);
 }
 
-// ---------- enrollment (circle scan) ----------
+// ---------- circle scan (register + sign in) ----------
 
-// Phone-style setup: the face sits in a circle ringed by ticks, and rolling the head lights the
-// ticks in the direction it points. Each direction also contributes an embedding sample, so the
-// person is later recognised from more than just straight on. Two passes, like the real thing.
+// Register is the phone-style setup: the face sits in a circle ringed by ticks, and rolling the
+// head lights the ticks in the direction it points. Each direction also contributes an embedding
+// sample, so the person is later recognised from more than just straight on. Two passes.
+//
+// Sign in reuses the same screen: the user looks straight at the camera while the ring fills, and
+// the answer is the person whose samples match best on average across those frames.
 //
 // Head direction comes from the face mesh and is measured from a straight-on baseline (a webcam
 // above the screen makes "straight" read as a few degrees of pitch). In the mirrored preview
 // +yaw points screen-right and +pitch points screen-down, so atan2(pitch, yaw) is the screen angle.
 const TICKS = 72;
+const TOP_TICK = TICKS * 3 / 4; // tick 0 is at 3 o'clock; sign-in progress starts at 12
 const SECTORS = 8;             // one sample per 45 degrees of head direction, per pass
 const PASSES = 2;
 const YAW_REACH = 0.22;        // radians from baseline that count as pointing in a direction
@@ -249,80 +354,156 @@ const MAX_TURN = 0.8;          // beyond ~45 degrees the embedding gets unreliab
 const TICK_SPREAD = 2;         // ticks lit either side of the current direction
 const COMPLETE_FRACTION = 0.9; // the last few ticks are filled in for free
 const BASELINE_FRAMES = 6;
-const BASELINE_MAX = 0.35;     // absolute yaw/pitch allowed while setting the baseline
+const BASELINE_MAX = 0.35;     // absolute yaw/pitch allowed while looking "straight"
 
-const enrollCanvas = $('enrollCanvas');
-const ectx = enrollCanvas.getContext('2d');
+const scanCanvas = $('scanCanvas');
+const sctx = scanCanvas.getContext('2d');
+let rendering = false;
 
-function startEnrollment(name) {
-  enrollment = {
+function openScan(mode, name = '') {
+  if (!cameraOk) return;
+  clearTimeout(scan?.timer);
+  scan = {
+    mode,
     name,
+    phase: mode === 'register' ? 'position' : 'identify',
+    // position -> [duplicate] -> scan -> between -> scan -> done   (register)
+    // identify -> done                                             (sign in)
     pass: 1,
-    phase: 'position', // position -> scan -> between -> scan -> done
     samples: [],
     baselineFrames: [],
     baseline: null,
+    target: null,      // existing person this registration adds to, if their face already matched
+    frames: [],        // per-frame scoreAll() results while signing in
     lit: new Float64Array(TICKS), // time each tick lit up, 0 = not yet
     sectors: new Set(),
     face: null,
     focus: null,
     pointer: null,
+    tint: 'ok',
     doneAt: 0,
+    timer: 0,
   };
-  const size = Math.round(enrollCanvas.getBoundingClientRect().width || 360) * (window.devicePixelRatio || 1);
-  enrollCanvas.width = size;
-  enrollCanvas.height = size;
-  $('enrollTitle').textContent = name;
-  $('enrollNext').hidden = true;
-  $('enrollCancel').hidden = false;
-  setEnrollText('Position your face within the circle.', '');
-  $('enrollScreen').hidden = false;
-  requestAnimationFrame(renderEnroll);
+  $('scanScreen').hidden = false;
+  const size = Math.round(scanCanvas.getBoundingClientRect().width || 360) * (window.devicePixelRatio || 1);
+  scanCanvas.width = size;
+  scanCanvas.height = size;
+  $('scanTitle').textContent = mode === 'register' ? `Registering ${name}` : 'Sign in';
+  setScanText(mode === 'register' ? 'Position your face within the circle.' : 'Look straight at the camera.');
+  setActions([cancelAction()]);
+  if (!rendering) {
+    rendering = true;
+    requestAnimationFrame(renderScan);
+  }
 }
 
-function closeEnrollment() {
-  enrollment = null;
-  $('enrollScreen').hidden = true;
+function closeScan(next) {
+  clearTimeout(scan?.timer);
+  scan = null;
+  $('scanScreen').hidden = true;
+  if (next) showScreen(next);
 }
 
-function setEnrollText(text, sub) {
-  if (text !== null) $('enrollText').textContent = text;
-  $('enrollSub').textContent = sub;
+function setScanText(text, sub = '', warn = false) {
+  if (text !== null) $('scanText').textContent = text;
+  $('scanSub').textContent = sub;
+  $('scanSub').className = warn ? 'warn' : '';
 }
 
-function onEnrollFaces(faces) {
-  const e = enrollment;  e.face = faces.length === 1 ? faces[0] : null;
-  if (e.phase !== 'position' && e.phase !== 'scan') return;
+const cancelAction = () => ({ label: 'Cancel', onClick: () => closeScan() });
 
+function setActions(actions) {
+  $('scanActions').replaceChildren(...actions.map(({ label, primary, onClick }) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    if (primary) b.className = 'primary';
+    b.addEventListener('click', onClick);
+    return b;
+  }));
+  $('scanActions').querySelector('.primary')?.focus();
+}
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && scan) closeScan();
+});
+
+function onScanFaces(faces) {
+  const e = scan;
+  e.face = faces.length === 1 ? faces[0] : null;
+  if (e.phase === 'identify') identifyStep(e, faces);
+  else if (e.phase === 'position' || e.phase === 'scan') registerStep(e, faces);
+}
+
+// Returns the single usable face in view, or null after telling the user what's wrong.
+function usableFace(e, faces, minScore) {
   if (faces.length !== 1) {
     e.pointer = null;
-    e.baselineFrames = [];
-    setEnrollText(null, faces.length ? 'Only one face should be in view.' : 'No face found.');
-    return;
+    setScanText(null, faces.length ? 'Only one face should be in view.' : 'No face found.', true);
+    return null;
   }
   const face = faces[0];
-  const angle = face.rotation?.angle;
-  const minScore = e.phase === 'scan' ? MIN_ANGLED_FACE_SCORE : MIN_FACE_SCORE;
-  if (!angle || !face.embedding?.length || !goodQuality(face, minScore)) {
+  if (!face.rotation?.angle || !face.embedding?.length || !goodQuality(face, minScore)) {
     e.pointer = null;
-    setEnrollText(null, 'Move closer.');
+    setScanText(null, 'Move closer.', true);
+    return null;
+  }
+  return face;
+}
+
+const lookingStraight = ({ yaw, pitch }) => Math.abs(yaw) <= BASELINE_MAX && Math.abs(pitch) <= BASELINE_MAX;
+
+function identifyStep(e, faces) {
+  const face = usableFace(e, faces, MIN_FACE_SCORE);
+  if (!face) return;
+  if (!lookingStraight(face.rotation.angle)) {
+    setScanText(null, 'Look straight at the camera.', true);
     return;
   }
+  setScanText(null, '');
+  e.frames.push(scoreAll(face.embedding));
+  const now = performance.now();
+  const upTo = Math.round((e.frames.length / IDENTIFY_FRAMES) * TICKS);
+  for (let i = 0; i < upTo; i++) {
+    const t = (TOP_TICK + i) % TICKS;
+    if (!e.lit[t]) e.lit[t] = now;
+  }
+  if (e.frames.length < IDENTIFY_FRAMES) return;
+  const { person, similarity } = bestOverFrames(e.frames);
+  if (person) welcome(e, person, similarity);
+  else notRecognised(e);
+}
+
+function registerStep(e, faces) {
+  const minScore = e.phase === 'scan' ? MIN_ANGLED_FACE_SCORE : MIN_FACE_SCORE;
+  const face = usableFace(e, faces, minScore);
+  if (!face) {
+    e.baselineFrames = [];
+    return;
+  }
+  const angle = face.rotation.angle;
 
   if (e.phase === 'position') {
-    if (Math.abs(angle.yaw) > BASELINE_MAX || Math.abs(angle.pitch) > BASELINE_MAX) {
+    if (!lookingStraight(angle)) {
       e.baselineFrames = [];
-      setEnrollText(null, 'Look straight at the camera.');
+      setScanText(null, 'Look straight at the camera.', true);
       return;
     }
-    setEnrollText(null, '');
-    e.baselineFrames.push({ yaw: angle.yaw, pitch: angle.pitch });
+    setScanText(null, '');
+    e.baselineFrames.push({ yaw: angle.yaw, pitch: angle.pitch, scores: scoreAll(face.embedding) });
     if (e.baselineFrames.length < BASELINE_FRAMES) return;
     const avg = (key) => e.baselineFrames.reduce((sum, f) => sum + f[key], 0) / e.baselineFrames.length;
     e.baseline = { yaw: avg('yaw'), pitch: avg('pitch') };
     e.samples.push([...face.embedding]);
-    e.phase = 'scan';
-    setEnrollText('Move your head slowly to complete the circle.', '');
+
+    // Is this face already registered? Same name: add to them. Different name: ask.
+    const match = bestOverFrames(e.baselineFrames.map((f) => f.scores));
+    if (match.person && match.person.name.toLowerCase() === e.name.toLowerCase()) {
+      e.target = match.person;
+    } else if (match.person) {
+      askDuplicate(e, match);
+      return;
+    }
+    startPass(e, 'Move your head slowly to complete the circle.');
     return;
   }
 
@@ -333,86 +514,125 @@ function onEnrollFaces(faces) {
   const dir = Math.atan2(dy / PITCH_REACH, dx / YAW_REACH);
   e.pointer = { dir, reach };
   if (Math.hypot(dx, dy) > MAX_TURN) {
-    setEnrollText(null, 'Not quite so far.');
+    setScanText(null, 'Not quite so far.', true);
     return;
   }
-  setEnrollText(null, '');
+  setScanText(null, '');
   if (reach < 1) return;
 
   const now = performance.now();
-  const center = Math.round(((dir + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI) * TICKS);
+  const turn = ((dir + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI);
+  const center = Math.round(turn * TICKS);
   for (let i = -TICK_SPREAD; i <= TICK_SPREAD; i++) {
     const t = (center + i + TICKS) % TICKS;
     if (!e.lit[t]) e.lit[t] = now;
   }
-  const sector = Math.round(((dir + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI) * SECTORS) % SECTORS;
+  const sector = Math.round(turn * SECTORS) % SECTORS;
   if (!e.sectors.has(sector)) {
     e.sectors.add(sector);
     e.samples.push([...face.embedding]);
   }
-  if (e.lit.filter(Boolean).length >= TICKS * COMPLETE_FRACTION) finishPass();
+  if (e.lit.filter(Boolean).length >= TICKS * COMPLETE_FRACTION) finishPass(e);
 }
 
-function finishPass() {
-  const e = enrollment;
+function startPass(e, text) {
+  e.phase = 'scan';
+  e.lit.fill(0);
+  e.sectors.clear();
+  setScanText(text);
+  setActions([cancelAction()]);
+}
+
+function askDuplicate(e, match) {
+  e.phase = 'duplicate';
+  e.pointer = null;
+  const { person, similarity } = match;
+  setScanText(`You're already registered as ${person.name}.`, `${pct(similarity)} match`);
+  setActions([
+    cancelAction(),
+    { label: 'Not me, keep going', onClick: () => startPass(e, 'Move your head slowly to complete the circle.') },
+    { label: `Sign in as ${person.name}`, primary: true, onClick: () => welcome(e, person, similarity) },
+  ]);
+}
+
+function finishPass(e) {
   const now = performance.now();
   e.lit.forEach((t, i) => { if (!t) e.lit[i] = now; });
   e.pointer = null;
   if (e.pass < PASSES) {
     e.phase = 'between';
-    setEnrollText('First scan complete.', '');
-    $('enrollNext').textContent = 'Continue';
-    $('enrollNext').hidden = false;
+    setScanText('First scan complete.');
+    setActions([
+      cancelAction(),
+      { label: 'Continue', primary: true, onClick: () => { e.pass++; startPass(e, 'Move your head slowly to complete the circle a second time.'); } },
+    ]);
     return;
   }
-  e.phase = 'done';
-  e.doneAt = now;
-  addSamples(e.name, e.samples);
-  setEnrollText('Face enrolled.', `${e.name} can now be recognised.`);
-  $('enrollCancel').hidden = true;
-  $('enrollNext').textContent = 'Done';
-  $('enrollNext').hidden = false;
+  const person = e.target ? addToPerson(e.target, e.samples) : createPerson(e.name, e.samples);
+  finish(e, 'ok');
+  setScanText(
+    e.target ? `Face updated, ${person.name}.` : `You're registered, ${person.name}!`,
+    'Next time, choose "Scan my face" and look at the camera.',
+  );
+  setActions([{ label: 'Done', primary: true, onClick: () => closeScan('home') }]);
 }
 
-$('enrollNext').addEventListener('click', () => {
-  const e = enrollment;
-  if (!e || e.phase === 'done') {
-    closeEnrollment();
+function welcome(e, person, similarity) {
+  const before = person.lastVisit ? `Last seen ${ago(person.lastVisit)}` : `Registered ${ago(person.added)}`;
+  recordVisit(person);
+  finish(e, 'ok');
+  setScanText(`Welcome back, ${person.name}!`, `${before} · visit #${person.visits} · ${pct(similarity)} match`);
+  setActions([
+    { label: 'Not me', onClick: () => openScan('identify') },
+    { label: 'Done', primary: true, onClick: () => closeScan('home') },
+  ]);
+}
+
+function notRecognised(e) {
+  finish(e, 'warn');
+  setScanText(
+    "We don't recognise you.",
+    people.length ? "Register and you'll be recognised next time." : 'Nobody has registered yet.',
+  );
+  setActions([
+    { label: 'Try again', onClick: () => openScan('identify') },
+    { label: 'Register', primary: true, onClick: () => closeScan('register') },
+  ]);
+}
+
+function finish(e, tint) {
+  const now = performance.now();
+  e.phase = 'done';
+  e.tint = tint;
+  e.doneAt = now;
+  e.pointer = null;
+  e.lit.forEach((t, i) => { if (!t) e.lit[i] = now; });
+  e.timer = setTimeout(() => { if (scan === e) closeScan('home'); }, RESULT_TIMEOUT_MS);
+}
+
+function renderScan(now) {
+  const e = scan;
+  if (!e) {
+    rendering = false;
     return;
   }
-  e.pass++;
-  e.phase = 'scan';
-  e.lit.fill(0);
-  e.sectors.clear();
-  $('enrollNext').hidden = true;
-  setEnrollText('Move your head slowly to complete the circle a second time.', '');
-});
-
-$('enrollCancel').addEventListener('click', closeEnrollment);
-document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && enrollment) closeEnrollment();
-});
-
-function renderEnroll(now) {
-  const e = enrollment;
-  if (!e) return;
-  const S = enrollCanvas.width;
+  const S = scanCanvas.width;
   const c = S / 2;
   const radius = S * 0.36;
   const tickIn = S * 0.405;
   const tickLen = S * 0.04;
-  ectx.clearRect(0, 0, S, S);
+  sctx.clearRect(0, 0, S, S);
 
   // Video, cropped around the face and mirrored, inside the circle. The crop eases toward the
   // face so the circle feels steady rather than jumping with every detection.
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  ectx.save();
-  ectx.beginPath();
-  ectx.arc(c, c, radius, 0, Math.PI * 2);
-  ectx.clip();
-  ectx.fillStyle = '#000';
-  ectx.fillRect(0, 0, S, S);
+  sctx.save();
+  sctx.beginPath();
+  sctx.arc(c, c, radius, 0, Math.PI * 2);
+  sctx.clip();
+  sctx.fillStyle = '#000';
+  sctx.fillRect(0, 0, S, S);
   if (vw && vh) {
     const target = e.face
       ? { x: e.face.box[0] + e.face.box[2] / 2, y: e.face.box[1] + e.face.box[3] / 2, size: Math.max(e.face.box[2], e.face.box[3]) * 1.9 }
@@ -425,33 +645,43 @@ function renderEnroll(now) {
     const fx = Math.min(Math.max(e.focus.x, half), vw - half);
     const fy = Math.min(Math.max(e.focus.y, half), vh - half);
     const k = (radius * 2) / e.focus.size;
-    ectx.translate(c, c);
-    ectx.scale(-1, 1);
-    ectx.drawImage(video, -fx * k, -fy * k, vw * k, vh * k);
+    sctx.translate(c, c);
+    sctx.scale(-1, 1);
+    sctx.drawImage(video, -fx * k, -fy * k, vw * k, vh * k);
   }
-  ectx.restore();
+  sctx.restore();
+
+  const rgb = e.phase === 'identify' ? '88, 166, 255' : e.tint === 'warn' ? '210, 153, 34' : '63, 185, 80';
 
   if (e.phase === 'done') {
-    // Dim the face and draw a check mark once it's finished.
+    // Dim the face, then a check mark (recognised / registered) or a question mark (unknown).
     const t = Math.min(1, (now - e.doneAt) / 400);
-    ectx.fillStyle = `rgba(14, 17, 22, ${0.6 * t})`;
-    ectx.beginPath();
-    ectx.arc(c, c, radius, 0, Math.PI * 2);
-    ectx.fill();
-    ectx.strokeStyle = `rgba(63, 185, 80, ${t})`;
-    ectx.lineWidth = S * 0.03;
-    ectx.lineCap = 'round';
-    ectx.lineJoin = 'round';
-    ectx.beginPath();
-    ectx.moveTo(c - radius * 0.32, c + radius * 0.02);
-    ectx.lineTo(c - radius * 0.08, c + radius * 0.26);
-    ectx.lineTo(c + radius * 0.36, c - radius * 0.22);
-    ectx.stroke();
+    sctx.fillStyle = `rgba(14, 17, 22, ${0.65 * t})`;
+    sctx.beginPath();
+    sctx.arc(c, c, radius, 0, Math.PI * 2);
+    sctx.fill();
+    sctx.strokeStyle = `rgba(${rgb}, ${t})`;
+    sctx.fillStyle = `rgba(${rgb}, ${t})`;
+    if (e.tint === 'ok') {
+      sctx.lineWidth = S * 0.03;
+      sctx.lineCap = 'round';
+      sctx.lineJoin = 'round';
+      sctx.beginPath();
+      sctx.moveTo(c - radius * 0.32, c + radius * 0.02);
+      sctx.lineTo(c - radius * 0.08, c + radius * 0.26);
+      sctx.lineTo(c + radius * 0.36, c - radius * 0.22);
+      sctx.stroke();
+    } else {
+      sctx.font = `700 ${radius * 0.9}px system-ui, sans-serif`;
+      sctx.textAlign = 'center';
+      sctx.textBaseline = 'middle';
+      sctx.fillText('?', c, c + radius * 0.04);
+    }
   }
 
-  // Tick ring. Unlit ticks grow toward the direction the head is pointing; lit ticks turn green.
-  ectx.lineCap = 'round';
-  ectx.lineWidth = Math.max(2, S * 0.008);
+  // Tick ring. While registering, unlit ticks grow toward the direction the head is pointing.
+  sctx.lineCap = 'round';
+  sctx.lineWidth = Math.max(2, S * 0.008);
   for (let i = 0; i < TICKS; i++) {
     const a = (i / TICKS) * Math.PI * 2;
     let len = tickLen;
@@ -462,39 +692,28 @@ function renderEnroll(now) {
       len = tickLen * (1 + near);
     }
     const litFor = e.lit[i] ? Math.min(1, (now - e.lit[i]) / 250) : 0;
-    ectx.strokeStyle = litFor ? `rgba(63, 185, 80, ${0.4 + 0.6 * litFor})` : 'rgba(139, 148, 158, 0.45)';
-    ectx.beginPath();
-    ectx.moveTo(c + Math.cos(a) * tickIn, c + Math.sin(a) * tickIn);
-    ectx.lineTo(c + Math.cos(a) * (tickIn + len), c + Math.sin(a) * (tickIn + len));
-    ectx.stroke();
+    sctx.strokeStyle = litFor ? `rgba(${rgb}, ${0.4 + 0.6 * litFor})` : 'rgba(139, 148, 158, 0.45)';
+    sctx.beginPath();
+    sctx.moveTo(c + Math.cos(a) * tickIn, c + Math.sin(a) * tickIn);
+    sctx.lineTo(c + Math.cos(a) * (tickIn + len), c + Math.sin(a) * (tickIn + len));
+    sctx.stroke();
   }
 
-  requestAnimationFrame(renderEnroll);
+  requestAnimationFrame(renderScan);
 }
 
-function setEnrollHint(text) {
-  $('enrollHint').textContent = text;
-}
-
-function enrollName() {
-  const name = $('name').value.trim();
-  if (!name) {
-    $('name').focus();
-    setEnrollHint('Type a name first.');
-  }
-  return name;
-}
-
-$('enrollCam').addEventListener('click', () => {
-  const name = enrollName();
-  if (name) startEnrollment(name);
-});
+// ---------- admin: photo enrollment ----------
 
 $('enrollPhoto').addEventListener('change', async (ev) => {
   const files = [...ev.target.files];
   ev.target.value = '';
-  const name = enrollName();
-  if (!name || !files.length) return;
+  const name = $('photoName').value.trim();
+  if (!name) {
+    $('photoName').focus();
+    $('photoHint').textContent = 'Type a name first.';
+    return;
+  }
+  if (!files.length) return;
   const samples = [];
   for (const file of files) {
     const url = URL.createObjectURL(file);
@@ -517,20 +736,21 @@ $('enrollPhoto').addEventListener('change', async (ev) => {
   }
   if (samples.length) {
     addSamples(name, samples);
-    setEnrollHint(`Added ${samples.length} sample(s) from photo for ${name}.`);
+    $('photoHint').textContent = `Added ${plural(samples.length, 'sample')} from photos for ${name}.`;
   } else {
-    setEnrollHint('No faces found in the selected photo(s).');
+    $('photoHint').textContent = 'No faces found in the selected photo(s).';
   }
 });
 
-// ---------- people list, import/export ----------
+// ---------- admin: people list, import/export ----------
 
 function renderPeople() {
   const list = $('people');
   list.replaceChildren();
   $('peopleCount').textContent = people.length ? `(${people.length})` : '';
+  $('removeAll').disabled = !people.length;
   if (!people.length) {
-    list.innerHTML = '<li class="empty">No one enrolled yet</li>';
+    list.innerHTML = '<li class="empty">No one registered yet</li>';
     return;
   }
   for (const p of people) {
@@ -540,7 +760,8 @@ function renderPeople() {
     name.textContent = p.name;
     const meta = document.createElement('span');
     meta.className = 'meta';
-    meta.textContent = `${p.samples.length} samples`;
+    meta.textContent = `${plural(p.samples.length, 'sample')} · ${plural(p.visits || 0, 'visit')}`;
+    meta.title = p.lastVisit ? `Last seen ${ago(p.lastVisit)}` : `Registered ${ago(p.added)}`;
     const del = document.createElement('button');
     del.textContent = 'Remove';
     del.addEventListener('click', () => {
@@ -555,6 +776,14 @@ function renderPeople() {
   }
 }
 
+$('removeAll').addEventListener('click', () => {
+  if (!confirm(`Remove all ${plural(people.length, 'person', 'people')}? This can't be undone.`)) return;
+  people = [];
+  presence.clear();
+  savePeople();
+  log('Removed everyone');
+});
+
 function renderHere(now, unknown) {
   const list = $('here');
   const items = [...presence.values()]
@@ -565,13 +794,13 @@ function renderHere(now, unknown) {
     const li = document.createElement('li');
     li.innerHTML = '<span class="dot"></span><span class="name"></span><span class="meta"></span>';
     li.querySelector('.name').textContent = p.name;
-    li.querySelector('.meta').textContent = `${Math.round(p.similarity * 100)}%`;
+    li.querySelector('.meta').textContent = pct(p.similarity);
     list.append(li);
   }
   if (unknown) {
     const li = document.createElement('li');
     li.innerHTML = '<span class="dot unknown"></span><span class="name"></span>';
-    li.querySelector('.name').textContent = `${unknown} unknown face${unknown === 1 ? '' : 's'}`;
+    li.querySelector('.name').textContent = `${plural(unknown, 'unknown face')}`;
     list.append(li);
   }
   if (!list.children.length) list.innerHTML = '<li class="empty">Nobody detected</li>';
@@ -603,13 +832,13 @@ $('import').addEventListener('change', async (ev) => {
         count++;
       }
     }
-    log(`Imported ${count} ${count === 1 ? 'person' : 'people'}`);
+    log(`Imported ${plural(count, 'person', 'people')}`);
   } catch (err) {
     log(`Import failed: ${escapeHtml(err.message)}`);
   }
 });
 
-// ---------- settings, log ----------
+// ---------- settings, log, helpers ----------
 
 $('threshold').value = threshold;
 $('thresholdValue').textContent = threshold.toFixed(2);
@@ -625,6 +854,16 @@ function log(html) {
   li.innerHTML = `<time>${time}</time>${html}`;
   $('log').prepend(li);
   while ($('log').children.length > 100) $('log').lastChild.remove();
+}
+
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+function ago(ts) {
+  const s = Math.round((ts - Date.now()) / 1000);
+  if (s > -45) return 'just now';
+  for (const [unit, size] of [['day', 86400], ['hour', 3600], ['minute', 60]]) {
+    if (-s >= size) return relative.format(Math.round(s / size), unit);
+  }
+  return relative.format(s, 'second');
 }
 
 function escapeHtml(s) {
@@ -650,7 +889,8 @@ async function startCamera() {
     $('placeholder').remove();
     return true;
   } catch (err) {
-    $('placeholder').textContent = `Camera unavailable: ${err.message}. You can still enroll from photos.`;
+    $('placeholder').textContent = `Camera unavailable: ${err.message}. You can still add people from photos.`;
+    $('homeCount').textContent = `Camera unavailable: ${err.message}`;
     return false;
   }
 }
@@ -666,9 +906,11 @@ async function main() {
     throw err;
   }
   log(`Models loaded (${human.tf.getBackend()} backend)`);
-  const cameraOk = await startCamera();
-  $('enrollCam').disabled = !cameraOk;
-  setStatus(cameraOk ? 'Scanning' : 'No camera', cameraOk ? 'ok' : 'err');
+  cameraOk = await startCamera();
+  $('goScan').disabled = !cameraOk;
+  $('goRegister').disabled = !cameraOk;
+  updateRegisterHint();
+  setStatus(cameraOk ? 'Ready' : 'No camera', cameraOk ? 'ok' : 'err');
   requestAnimationFrame(loop);
 }
 
