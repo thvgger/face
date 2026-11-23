@@ -363,6 +363,9 @@ let rendering = false;
 function openScan(mode, name = '') {
   if (!cameraOk) return;
   clearTimeout(scan?.timer);
+  // The <video> lives in the (hidden) admin view; make sure the browser hasn't paused it.
+  if (video.paused) video.play().catch(() => {});
+  document.activeElement?.blur(); // so Enter doesn't resubmit the form behind the overlay
   scan = {
     mode,
     name,
