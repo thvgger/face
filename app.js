@@ -32,6 +32,9 @@ const LEAVE_AFTER_MS = 4000;
 const HERE_NOW_MS = 1500;
 const IDENTIFY_FRAMES = 10;    // frames averaged before deciding who someone is
 const RESULT_TIMEOUT_MS = 15000; // result screens go back home on their own, kiosk-style
+const QUICK_SAMPLES = 5;       // quick registration: straight-on samples to keep
+const QUICK_EVERY = 3;         // ...one every few frames, so they aren't all the same frame
+const NEXT_PERSON_MS = 2000;   // batch mode: pause on the check mark before the next name
 
 const $ = (id) => document.getElementById(id);
 const video = $('video');
@@ -63,6 +66,9 @@ let people = store.get('faceid.people', []);
 // Human normalises similarity so ~0.5+ is a match. On Human's sample photos, different people
 // peaked at 0.43; the same person across years scored 0.32-0.42, so enroll from the camera.
 let threshold = store.get('faceid.threshold', 0.5);
+let fullScan = store.get('faceid.fullScan', false); // two-pass head-roll circle instead of quick capture
+let batch = store.get('faceid.batch', true);         // after registering, go straight to the next name
+const registeredThisSession = [];
 
 // Flattened view of every stored sample, rebuilt whenever `people` changes.
 let descriptors = [];
@@ -164,9 +170,19 @@ function showScreen(name) {
   if (name === 'admin') presence.clear(); // presence isn't tracked while admin is closed
   if (name === 'register') {
     $('regName').value = '';
+    $('registerLede').textContent = fullScan
+      ? "Next you'll look at the camera and slowly roll your head in a circle, twice."
+      : "Next, look at the camera for a second or two.";
+    renderSession();
     updateRegisterHint();
     $('regName').focus();
   }
+}
+
+function renderSession() {
+  const n = registeredThisSession.length;
+  const shown = registeredThisSession.slice(-8).join(', ');
+  $('sessionList').textContent = n ? `Registered this session (${n}): ${n > 8 ? '…, ' : ''}${shown}` : '';
 }
 
 $('homeLink').addEventListener('click', () => showScreen('home'));
@@ -334,9 +350,11 @@ function updatePresence(faces) {
 
 // ---------- circle scan (register + sign in) ----------
 
-// Register is the phone-style setup: the face sits in a circle ringed by ticks, and rolling the
-// head lights the ticks in the direction it points. Each direction also contributes an embedding
-// sample, so the person is later recognised from more than just straight on. Two passes.
+// Register has two modes. Quick (the default): look at the camera while the ring fills, and a few
+// straight-on samples are kept. Sign-in also asks for a straight-on face, so these are the samples
+// that matter most. Full circle is the phone-style setup: rolling the head lights the ticks in the
+// direction it points, and each direction adds a sample, so the live admin view also recognises
+// turned heads. Two passes.
 //
 // Sign in reuses the same screen: the user looks straight at the camera while the ring fills, and
 // the answer is the person whose samples match best on average across those frames.
@@ -355,6 +373,7 @@ const TICK_SPREAD = 2;         // ticks lit either side of the current direction
 const COMPLETE_FRACTION = 0.9; // the last few ticks are filled in for free
 const BASELINE_FRAMES = 6;
 const BASELINE_MAX = 0.35;     // absolute yaw/pitch allowed while looking "straight"
+const QUICK_FRAMES = BASELINE_FRAMES + (QUICK_SAMPLES - 1) * QUICK_EVERY; // quick ring fills over these
 
 const scanCanvas = $('scanCanvas');
 const sctx = scanCanvas.getContext('2d');
@@ -370,8 +389,11 @@ function openScan(mode, name = '') {
     mode,
     name,
     phase: mode === 'register' ? 'position' : 'identify',
-    // position -> [duplicate] -> scan -> between -> scan -> done   (register)
+    // position -> [duplicate] -> capture -> done                   (register, quick)
+    // position -> [duplicate] -> scan -> between -> scan -> done   (register, full circle)
     // identify -> done                                             (sign in)
+    quick: !fullScan,
+    captureFrames: 0,
     pass: 1,
     samples: [],
     baselineFrames: [],
@@ -392,7 +414,7 @@ function openScan(mode, name = '') {
   scanCanvas.width = size;
   scanCanvas.height = size;
   $('scanTitle').textContent = mode === 'register' ? `Registering ${name}` : 'Sign in';
-  setScanText(mode === 'register' ? 'Position your face within the circle.' : 'Look straight at the camera.');
+  setScanText(mode === 'register' && fullScan ? 'Position your face within the circle.' : 'Look straight at the camera.');
   setActions([cancelAction()]);
   if (!rendering) {
     rendering = true;
@@ -434,7 +456,17 @@ function onScanFaces(faces) {
   const e = scan;
   e.face = faces.length === 1 ? faces[0] : null;
   if (e.phase === 'identify') identifyStep(e, faces);
-  else if (e.phase === 'position' || e.phase === 'scan') registerStep(e, faces);
+  else if (e.phase === 'position' || e.phase === 'capture' || e.phase === 'scan') registerStep(e, faces);
+}
+
+// Lights the ring clockwise from 12 o'clock, `fraction` of the way round.
+function fillProgress(e, fraction) {
+  const now = performance.now();
+  const upTo = Math.min(TICKS, Math.round(fraction * TICKS));
+  for (let i = 0; i < upTo; i++) {
+    const t = (TOP_TICK + i) % TICKS;
+    if (!e.lit[t]) e.lit[t] = now;
+  }
 }
 
 // Returns the single usable face in view, or null after telling the user what's wrong.
@@ -464,12 +496,7 @@ function identifyStep(e, faces) {
   }
   setScanText(null, '');
   e.frames.push(scoreAll(face.embedding));
-  const now = performance.now();
-  const upTo = Math.round((e.frames.length / IDENTIFY_FRAMES) * TICKS);
-  for (let i = 0; i < upTo; i++) {
-    const t = (TOP_TICK + i) % TICKS;
-    if (!e.lit[t]) e.lit[t] = now;
-  }
+  fillProgress(e, e.frames.length / IDENTIFY_FRAMES);
   if (e.frames.length < IDENTIFY_FRAMES) return;
   const { person, similarity } = bestOverFrames(e.frames);
   if (person) welcome(e, person, similarity);
@@ -480,19 +507,31 @@ function registerStep(e, faces) {
   const minScore = e.phase === 'scan' ? MIN_ANGLED_FACE_SCORE : MIN_FACE_SCORE;
   const face = usableFace(e, faces, minScore);
   if (!face) {
-    e.baselineFrames = [];
+    restartPosition(e);
     return;
   }
   const angle = face.rotation.angle;
 
-  if (e.phase === 'position') {
+  if (e.phase === 'position' || e.phase === 'capture') {
     if (!lookingStraight(angle)) {
-      e.baselineFrames = [];
+      restartPosition(e);
       setScanText(null, 'Look straight at the camera.', true);
       return;
     }
     setScanText(null, '');
+  }
+
+  if (e.phase === 'capture') {
+    e.captureFrames++;
+    if (e.captureFrames % QUICK_EVERY === 0) e.samples.push([...face.embedding]);
+    fillProgress(e, (BASELINE_FRAMES + e.captureFrames) / QUICK_FRAMES);
+    if (e.samples.length >= QUICK_SAMPLES) completeRegistration(e);
+    return;
+  }
+
+  if (e.phase === 'position') {
     e.baselineFrames.push({ yaw: angle.yaw, pitch: angle.pitch, scores: scoreAll(face.embedding) });
+    if (e.quick) fillProgress(e, e.baselineFrames.length / QUICK_FRAMES);
     if (e.baselineFrames.length < BASELINE_FRAMES) return;
     const avg = (key) => e.baselineFrames.reduce((sum, f) => sum + f[key], 0) / e.baselineFrames.length;
     e.baseline = { yaw: avg('yaw'), pitch: avg('pitch') };
@@ -506,7 +545,7 @@ function registerStep(e, faces) {
       askDuplicate(e, match);
       return;
     }
-    startPass(e, 'Move your head slowly to complete the circle.');
+    beginCapture(e);
     return;
   }
 
@@ -538,6 +577,26 @@ function registerStep(e, faces) {
   if (e.lit.filter(Boolean).length >= TICKS * COMPLETE_FRACTION) finishPass(e);
 }
 
+// Losing the face (or looking away) before the baseline is set starts it over. Later phases
+// just pause, so a brief slip doesn't throw away progress.
+function restartPosition(e) {
+  if (e.phase !== 'position') return;
+  e.baselineFrames = [];
+  if (e.quick) e.lit.fill(0);
+}
+
+// After the straight-on baseline: quick mode keeps sampling straight-on frames, full mode asks
+// for the head-roll circle.
+function beginCapture(e) {
+  if (!e.quick) {
+    startPass(e, 'Move your head slowly to complete the circle.');
+    return;
+  }
+  e.phase = 'capture';
+  setScanText('Hold still…');
+  setActions([cancelAction()]);
+}
+
 function startPass(e, text) {
   e.phase = 'scan';
   e.lit.fill(0);
@@ -553,7 +612,7 @@ function askDuplicate(e, match) {
   setScanText(`You're already registered as ${person.name}.`, `${pct(similarity)} match`);
   setActions([
     cancelAction(),
-    { label: 'Not me, keep going', onClick: () => startPass(e, 'Move your head slowly to complete the circle.') },
+    { label: 'Not me, keep going', onClick: () => beginCapture(e) },
     { label: `Sign in as ${person.name}`, primary: true, onClick: () => welcome(e, person, similarity) },
   ]);
 }
@@ -571,13 +630,30 @@ function finishPass(e) {
     ]);
     return;
   }
+  completeRegistration(e);
+}
+
+function completeRegistration(e) {
   const person = e.target ? addToPerson(e.target, e.samples) : createPerson(e.name, e.samples);
-  finish(e, 'ok');
-  setScanText(
-    e.target ? `Face updated, ${person.name}.` : `You're registered, ${person.name}!`,
-    'Next time, choose "Scan my face" and look at the camera.',
-  );
-  setActions([{ label: 'Done', primary: true, onClick: () => closeScan('home') }]);
+  registeredThisSession.push(person.name);
+  $('regName').value = ''; // the form behind the overlay is ready for the next name
+  const headline = e.target ? `Face updated, ${person.name}.` : `${person.name} is registered!`;
+  if (batch) {
+    // Batch mode: brief check mark, then straight back to the name field. Enter skips the wait.
+    finish(e, 'ok', NEXT_PERSON_MS, 'register');
+    setScanText(headline, 'Next person…');
+    setActions([
+      { label: 'Stop', onClick: () => closeScan('home') },
+      { label: 'Next person', primary: true, onClick: () => closeScan('register') },
+    ]);
+  } else {
+    finish(e, 'ok');
+    setScanText(headline, 'Next time, choose "Scan my face" and look at the camera.');
+    setActions([
+      { label: 'Register another', onClick: () => closeScan('register') },
+      { label: 'Done', primary: true, onClick: () => closeScan('home') },
+    ]);
+  }
 }
 
 function welcome(e, person, similarity) {
@@ -603,14 +679,14 @@ function notRecognised(e) {
   ]);
 }
 
-function finish(e, tint) {
+function finish(e, tint, after = RESULT_TIMEOUT_MS, next = 'home') {
   const now = performance.now();
   e.phase = 'done';
   e.tint = tint;
   e.doneAt = now;
   e.pointer = null;
   e.lit.forEach((t, i) => { if (!t) e.lit[i] = now; });
-  e.timer = setTimeout(() => { if (scan === e) closeScan('home'); }, RESULT_TIMEOUT_MS);
+  e.timer = setTimeout(() => { if (scan === e) closeScan(next); }, after);
 }
 
 function renderScan(now) {
@@ -849,6 +925,18 @@ $('threshold').addEventListener('input', (ev) => {
   threshold = Number(ev.target.value);
   $('thresholdValue').textContent = threshold.toFixed(2);
   store.set('faceid.threshold', threshold);
+});
+
+$('fullScan').checked = fullScan;
+$('fullScan').addEventListener('change', (ev) => {
+  fullScan = ev.target.checked;
+  store.set('faceid.fullScan', fullScan);
+});
+
+$('batchMode').checked = batch;
+$('batchMode').addEventListener('change', (ev) => {
+  batch = ev.target.checked;
+  store.set('faceid.batch', batch);
 });
 
 function log(html) {

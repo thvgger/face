@@ -107,6 +107,8 @@
     .register-actions button { padding: 10px 16px; }
     #registerHint { min-height: 1.45em; font-size: 13px; }
     #registerHint.warn { color: var(--warn); }
+    .register-options { justify-content: center; margin-top: 22px; }
+    #sessionList { min-height: 1.45em; }
 
     /* ---------- admin ---------- */
     .grid {
@@ -223,13 +225,15 @@
     <section class="screen" id="register" hidden>
       <form class="hero narrow" id="registerForm" autocomplete="off">
         <h1>What's your name?</h1>
-        <p class="lede">Next you'll look at the camera and slowly roll your head in a circle, twice.</p>
-        <input type="text" class="big-input" id="regName" placeholder="Your name" maxlength="40">
+        <p class="lede" id="registerLede"></p>
+        <input type="text" class="big-input" id="regName" placeholder="Name" maxlength="40">
         <p class="hint" id="registerHint"></p>
         <div class="row center register-actions">
           <button type="button" id="registerBack">Back</button>
           <button type="submit" class="primary" id="registerStart" disabled>Start face scan</button>
         </div>
+        <label class="check register-options"><input type="checkbox" id="batchMode"> Keep registering: go straight to the next person</label>
+        <p class="hint" id="sessionList"></p>
       </form>
     </section>
 
@@ -279,6 +283,7 @@
             </div>
             <p class="hint">Higher = stricter (fewer false matches, more "Unknown").</p>
             <label class="check"><input type="checkbox" id="showLiveness" checked> Show liveness / anti-spoof scores</label>
+        <label class="check"><input type="checkbox" id="fullScan"> Full circle scan when registering (slower; helps the live view recognise turned heads)</label>
           </div>
 
           <div class="card">
