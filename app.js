@@ -35,6 +35,14 @@ const RESULT_TIMEOUT_MS = 15000; // result screens go back home on their own, ki
 const QUICK_SAMPLES = 5;       // quick registration: straight-on samples to keep
 const QUICK_EVERY = 3;         // ...one every few frames, so they aren't all the same frame
 const NEXT_PERSON_MS = 2000;   // batch mode: pause on the check mark before the next name
+// Sign-in liveness, modelled on Human's faceid demo: the anti-spoof ("real") and liveness ("live")
+// models must pass on average, and the person must blink when asked. A photo can't blink.
+const LIVENESS_MIN = 0.5;      // minimum average real/live score over the identify frames
+const BLINK_CLOSED = 0.5;      // eyes count as closed below this fraction of their open size...
+const BLINK_OPEN = 0.8;        // ...and open again above this
+const BLINK_TIMEOUT_MS = 6000;
+const BLINK_HINT_MS = 2500;    // after this, suggest a slower blink (low frame rates can miss fast ones)
+const BLINK_LOST_FRAMES = 5;   // face out of view this long during the blink: start sign-in over
 
 const $ = (id) => document.getElementById(id);
 const video = $('video');
@@ -68,6 +76,7 @@ let people = store.get('faceid.people', []);
 let threshold = store.get('faceid.threshold', 0.5);
 let fullScan = store.get('faceid.fullScan', false); // two-pass head-roll circle instead of quick capture
 let batch = store.get('faceid.batch', true);         // after registering, go straight to the next name
+let livenessCheck = store.get('faceid.liveness', true); // blink + anti-spoof before signing in
 const registeredThisSession = [];
 
 // Flattened view of every stored sample, rebuilt whenever `people` changes.
@@ -391,8 +400,16 @@ function openScan(mode, name = '') {
     phase: mode === 'register' ? 'position' : 'identify',
     // position -> [duplicate] -> capture -> done                   (register, quick)
     // position -> [duplicate] -> scan -> between -> scan -> done   (register, full circle)
-    // identify -> done                                             (sign in)
+    // identify -> [blink] -> done                                  (sign in)
     quick: !fullScan,
+    real: [],          // per-frame anti-spoof / liveness scores while signing in
+    live: [],
+    eyes: [],          // per-frame eye openness while signing in, for the blink baseline
+    match: null,       // who the face matched, kept hidden until the blink passes
+    blinkAt: 0,
+    eyesClosed: false,
+    lostFrames: 0,
+    glyph: '?',
     captureFrames: 0,
     pass: 1,
     samples: [],
@@ -456,6 +473,7 @@ function onScanFaces(faces) {
   const e = scan;
   e.face = faces.length === 1 ? faces[0] : null;
   if (e.phase === 'identify') identifyStep(e, faces);
+  else if (e.phase === 'blink') blinkStep(e, faces);
   else if (e.phase === 'position' || e.phase === 'capture' || e.phase === 'scan') registerStep(e, faces);
 }
 
@@ -496,11 +514,92 @@ function identifyStep(e, faces) {
   }
   setScanText(null, '');
   e.frames.push(scoreAll(face.embedding));
+  e.real.push(face.real ?? 0); // a missing score counts as a fail, not a pass
+  e.live.push(face.live ?? 0);
+  const open = eyeOpenness(face);
+  if (open !== null) e.eyes.push(open);
   fillProgress(e, e.frames.length / IDENTIFY_FRAMES);
   if (e.frames.length < IDENTIFY_FRAMES) return;
-  const { person, similarity } = bestOverFrames(e.frames);
-  if (person) welcome(e, person, similarity);
-  else notRecognised(e);
+
+  const match = bestOverFrames(e.frames);
+  if (!match.person) {
+    notRecognised(e);
+    return;
+  }
+  if (!livenessCheck) {
+    welcome(e, match.person, match.similarity);
+    return;
+  }
+  const real = average(e.real);
+  const live = average(e.live);
+  if (real < LIVENESS_MIN || live < LIVENESS_MIN) {
+    log(`Blocked sign-in as <b>${escapeHtml(match.person.name)}</b>: looks like a photo or screen (real ${pct(real)}, live ${pct(live)})`);
+    livenessFailed(e, "This doesn't look like a live face.", `Photos and screens can't sign in. Anti-spoof ${pct(real)} · liveness ${pct(live)}`);
+    return;
+  }
+  // Passive checks passed: now the active one. The name stays hidden until it's done.
+  e.phase = 'blink';
+  e.match = match;
+  e.openEyes = median(e.eyes);
+  e.blinkAt = performance.now();
+  setScanText('Now blink.');
+}
+
+const average = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+const median = (xs) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] : 0);
+
+// How open the eyes are: eyelid gap over eye-region height, averaged over both eyes. These are the
+// face-mesh landmarks Human's own blink gesture uses.
+function eyeOpenness(face) {
+  const m = face.mesh;
+  if (!m || m.length < 468) return null;
+  const ratio = (a, b, c, d) => Math.abs(m[a][1] - m[b][1]) / Math.max(1e-6, Math.abs(m[c][1] - m[d][1]));
+  return (ratio(374, 386, 443, 450) + ratio(145, 159, 223, 230)) / 2;
+}
+
+// A blink is the eyes closing well below their usual openness for this person, then reopening.
+function blinkStep(e, faces) {
+  const elapsed = performance.now() - e.blinkAt;
+  if (elapsed > BLINK_TIMEOUT_MS) {
+    log(`Blocked sign-in as <b>${escapeHtml(e.match.person.name)}</b>: no blink`);
+    livenessFailed(e, "We didn't see you blink.", 'Look at the camera and blink when asked.');
+    return;
+  }
+  const face = faces.length === 1 && faces[0].embedding?.length ? faces[0] : null;
+  if (!face) {
+    // Someone could swap a photo for a real face while it's out of view, so don't carry on.
+    if (faces.length > 1 || ++e.lostFrames > BLINK_LOST_FRAMES) {
+      openScan('identify');
+      setScanText(null, 'Keep just your face in view.', true);
+    }
+    return;
+  }
+  e.lostFrames = 0;
+  setScanText(null, elapsed > BLINK_HINT_MS ? 'Try a slow, full blink.' : '');
+  const open = eyeOpenness(face);
+  if (open === null || !e.openEyes) return;
+  if (!e.eyesClosed) {
+    if (open < e.openEyes * BLINK_CLOSED) e.eyesClosed = true;
+    return;
+  }
+  if (open < e.openEyes * BLINK_OPEN) return;
+  // Eyes are open again. Check the face that blinked is the one that matched.
+  const { person, similarity } = e.match;
+  if ((scoreAll(face.embedding).get(person) || 0) >= threshold) {
+    welcome(e, person, similarity);
+  } else {
+    openScan('identify');
+  }
+}
+
+function livenessFailed(e, text, sub) {
+  finish(e, 'warn');
+  e.glyph = '!';
+  setScanText(text, sub);
+  setActions([
+    { label: 'Done', onClick: () => closeScan('home') },
+    { label: 'Try again', primary: true, onClick: () => openScan('identify') },
+  ]);
 }
 
 function registerStep(e, faces) {
@@ -931,6 +1030,12 @@ $('fullScan').checked = fullScan;
 $('fullScan').addEventListener('change', (ev) => {
   fullScan = ev.target.checked;
   store.set('faceid.fullScan', fullScan);
+});
+
+$('liveness').checked = livenessCheck;
+$('liveness').addEventListener('change', (ev) => {
+  livenessCheck = ev.target.checked;
+  store.set('faceid.liveness', livenessCheck);
 });
 
 $('batchMode').checked = batch;
