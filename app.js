@@ -712,7 +712,8 @@ function askDuplicate(e, match) {
   setActions([
     cancelAction(),
     { label: 'Not me, keep going', onClick: () => beginCapture(e) },
-    { label: `Sign in as ${person.name}`, primary: true, onClick: () => welcome(e, person, similarity) },
+    // Goes through the normal sign-in, so the liveness check still applies.
+    { label: 'Sign in instead', primary: true, onClick: () => openScan('identify') },
   ]);
 }
 
