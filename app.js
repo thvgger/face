@@ -829,7 +829,10 @@ function renderScan(now) {
   }
   sctx.restore();
 
-  const rgb = e.phase === 'identify' ? '88, 166, 255' : e.tint === 'warn' ? '210, 153, 34' : '63, 185, 80';
+  const signingIn = e.phase === 'identify' || e.phase === 'blink';
+  const rgb = signingIn ? '88, 166, 255' : e.tint === 'warn' ? '210, 153, 34' : '63, 185, 80';
+  // While waiting for a blink, the ring drains as a countdown.
+  const blinkLeft = e.phase === 'blink' ? Math.max(0, 1 - (now - e.blinkAt) / BLINK_TIMEOUT_MS) : 0;
 
   if (e.phase === 'done') {
     // Dim the face, then a check mark (recognised / registered) or a question mark (unknown).
@@ -853,7 +856,7 @@ function renderScan(now) {
       sctx.font = `700 ${radius * 0.9}px system-ui, sans-serif`;
       sctx.textAlign = 'center';
       sctx.textBaseline = 'middle';
-      sctx.fillText('?', c, c + radius * 0.04);
+      sctx.fillText(e.glyph, c, c + radius * 0.04);
     }
   }
 
@@ -869,7 +872,9 @@ function renderScan(now) {
       const near = Math.max(0, 1 - diff / 0.5) * Math.min(1, e.pointer.reach);
       len = tickLen * (1 + near);
     }
-    const litFor = e.lit[i] ? Math.min(1, (now - e.lit[i]) / 250) : 0;
+    const litFor = e.phase === 'blink'
+      ? ((i - TOP_TICK + TICKS) % TICKS < blinkLeft * TICKS ? 1 : 0)
+      : e.lit[i] ? Math.min(1, (now - e.lit[i]) / 250) : 0;
     sctx.strokeStyle = litFor ? `rgba(${rgb}, ${0.4 + 0.6 * litFor})` : 'rgba(139, 148, 158, 0.45)';
     sctx.beginPath();
     sctx.moveTo(c + Math.cos(a) * tickIn, c + Math.sin(a) * tickIn);
