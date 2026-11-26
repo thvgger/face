@@ -1106,13 +1106,14 @@ function renderScan(now) {
     }
   }
 
-  // Tick ring. While registering, unlit ticks grow toward the direction the head is pointing.
+  // Tick ring. Ticks grow toward e.pointer: where the head points while registering (full circle),
+  // or the side to turn toward during the moves.
   sctx.lineCap = 'round';
   sctx.lineWidth = Math.max(2, S * 0.008);
   for (let i = 0; i < TICKS; i++) {
     const a = (i / TICKS) * Math.PI * 2;
     let len = tickLen;
-    if (e.pointer && e.phase === 'scan') {
+    if (e.pointer && (e.phase === 'scan' || e.phase === 'challenge')) {
       let diff = Math.abs(a - ((e.pointer.dir + Math.PI * 2) % (Math.PI * 2)));
       diff = Math.min(diff, Math.PI * 2 - diff);
       const near = Math.max(0, 1 - diff / 0.5) * Math.min(1, e.pointer.reach);
