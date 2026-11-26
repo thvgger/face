@@ -35,14 +35,29 @@ const RESULT_TIMEOUT_MS = 15000; // result screens go back home on their own, ki
 const QUICK_SAMPLES = 5;       // quick registration: straight-on samples to keep
 const QUICK_EVERY = 3;         // ...one every few frames, so they aren't all the same frame
 const NEXT_PERSON_MS = 2000;   // batch mode: pause on the check mark before the next name
-// Sign-in liveness, modelled on Human's faceid demo: the anti-spoof ("real") and liveness ("live")
-// models must pass on average, and the person must blink when asked. A photo can't blink.
+// Sign-in liveness. Three checks, all passed before the name is shown:
+//  1. Passive: Human's anti-spoof ("real") and liveness ("live") models must pass on average.
+//  2. Screen flash: the screen shows a random colour sequence and the face must pick up each colour.
+//     A face lit by the screen does; a video replayed on a phone, or a feed injected through a
+//     virtual camera, doesn't.
+//  3. Moves: a random sequence of turn left / turn right / blink / open mouth, chosen by the server.
+//     A pre-recorded video can't know the order.
 const LIVENESS_MIN = 0.5;      // minimum average real/live score over the identify frames
+const FLASH_MS = 500;          // per colour: 2 changes a second, under WCAG's 3-flashes-a-second limit
+const FLASH_LEAD_MS = 700;     // time to read "hold still" before the first colour
+const FLASH_SETTLE_MS = 250;   // skip the start of each colour (screen + camera latency)
+const FLASH_MIN_CORR = 0.5;    // how closely the face's colour changes follow the flashes (-1..1)
+const FLASH_MIN_SHIFT = 0.004; // ...and how big they must be, in chromaticity (r/(r+g+b) etc.)
+const FLASH_TRIES = 3;         // re-runs allowed when too few frames were measured
+const STEP_TIMEOUT_MS = 5000;  // time allowed for each move
+const BLINK_HINT_MS = 2500;    // after this, suggest a slower blink (low frame rates can miss fast ones)
 const BLINK_CLOSED = 0.5;      // eyes count as closed below this fraction of their open size...
 const BLINK_OPEN = 0.8;        // ...and open again above this
-const BLINK_TIMEOUT_MS = 6000;
-const BLINK_HINT_MS = 2500;    // after this, suggest a slower blink (low frame rates can miss fast ones)
-const BLINK_LOST_FRAMES = 5;   // face out of view this long during the blink: start sign-in over
+const TURN_YAW = 0.25;         // radians from straight-on that count as a deliberate turn (~14°)
+const TURN_NEUTRAL = 0.12;     // ...and within this counts as facing the camera again
+const MOUTH_OPEN = 0.06;       // lip gap (fraction of face height) above normal that counts as open...
+const MOUTH_NEUTRAL = 0.03;    // ...and below this counts as closed again
+const LOST_FRAMES = 5;         // face out of view this long during the checks: start sign-in over
 
 const $ = (id) => document.getElementById(id);
 const video = $('video');
@@ -76,7 +91,8 @@ let people = store.get('faceid.people', []);
 let threshold = store.get('faceid.threshold', 0.5);
 let fullScan = store.get('faceid.fullScan', false); // two-pass head-roll circle instead of quick capture
 let batch = store.get('faceid.batch', true);         // after registering, go straight to the next name
-let livenessCheck = store.get('faceid.liveness', true); // blink + anti-spoof before signing in
+let livenessCheck = store.get('faceid.liveness', true); // anti-spoof + flash + moves before signing in
+let flashCheck = store.get('faceid.flash', true);       // the screen-flash part of it
 const registeredThisSession = [];
 
 // Flattened view of every stored sample, rebuilt whenever `people` changes.
@@ -400,13 +416,22 @@ function openScan(mode, name = '') {
     phase: mode === 'register' ? 'position' : 'identify',
     // position -> [duplicate] -> capture -> done                   (register, quick)
     // position -> [duplicate] -> scan -> between -> scan -> done   (register, full circle)
-    // identify -> [blink] -> done                                  (sign in)
+    // identify -> [waiting] -> [flash] -> [challenge] -> done      (sign in)
     quick: !fullScan,
-    real: [],          // per-frame anti-spoof / liveness scores while signing in
+    real: [],          // per-frame values while signing in: anti-spoof, liveness,
     live: [],
-    eyes: [],          // per-frame eye openness while signing in, for the blink baseline
-    match: null,       // who the face matched, kept hidden until the blink passes
-    blinkAt: 0,
+    yaws: [],          // head yaw, eye openness and mouth openness (for this person's baseline)
+    eyes: [],
+    mouths: [],
+    base: null,        // { yaw, eyes, mouth } when looking straight at the camera
+    match: null,       // who the face matched, kept hidden until every check passes
+    challenge: null,   // { steps, flashes } from the server
+    challengeError: false,
+    flash: null,       // { colours, start, sums } while the screen flashes
+    flashTries: 0,
+    step: 0,           // index into challenge.steps
+    stepAt: 0,
+    ready: false,      // seen facing the camera since this step began
     eyesClosed: false,
     lostFrames: 0,
     glyph: '?',
@@ -426,6 +451,15 @@ function openScan(mode, name = '') {
     doneAt: 0,
     timer: 0,
   };
+  if (mode === 'identify' && livenessCheck) {
+    // Fetched now so it's ready by the time the face is identified.
+    const e = scan;
+    fetchChallenge().then((c) => { e.challenge = c; }, (err) => {
+      e.challengeError = true;
+      console.error(err);
+    });
+  }
+  $('scanScreen').style.background = '';
   $('scanScreen').hidden = false;
   const size = Math.round(scanCanvas.getBoundingClientRect().width || 360) * (window.devicePixelRatio || 1);
   scanCanvas.width = size;
@@ -443,6 +477,7 @@ function closeScan(next) {
   clearTimeout(scan?.timer);
   scan = null;
   $('scanScreen').hidden = true;
+  $('scanScreen').style.background = '';
   if (next) showScreen(next);
 }
 
@@ -473,7 +508,9 @@ function onScanFaces(faces) {
   const e = scan;
   e.face = faces.length === 1 ? faces[0] : null;
   if (e.phase === 'identify') identifyStep(e, faces);
-  else if (e.phase === 'blink') blinkStep(e, faces);
+  else if (e.phase === 'waiting') startChecks(e);
+  else if (e.phase === 'flash') flashStep(e, faces);
+  else if (e.phase === 'challenge') challengeStep(e, faces);
   else if (e.phase === 'position' || e.phase === 'capture' || e.phase === 'scan') registerStep(e, faces);
 }
 
@@ -516,8 +553,11 @@ function identifyStep(e, faces) {
   e.frames.push(scoreAll(face.embedding));
   e.real.push(face.real ?? 0); // a missing score counts as a fail, not a pass
   e.live.push(face.live ?? 0);
-  const open = eyeOpenness(face);
-  if (open !== null) e.eyes.push(open);
+  e.yaws.push(face.rotation.angle.yaw);
+  const eyes = eyeOpenness(face);
+  const mouth = mouthOpenness(face);
+  if (eyes !== null) e.eyes.push(eyes);
+  if (mouth !== null) e.mouths.push(mouth);
   fillProgress(e, e.frames.length / IDENTIFY_FRAMES);
   if (e.frames.length < IDENTIFY_FRAMES) return;
 
@@ -537,12 +577,248 @@ function identifyStep(e, faces) {
     livenessFailed(e, "This doesn't look like a live face.", `Photos and screens can't sign in. Anti-spoof ${pct(real)} · liveness ${pct(live)}`);
     return;
   }
-  // Passive checks passed: now the active one. The name stays hidden until it's done.
-  e.phase = 'blink';
+  // Passive checks passed: now the active ones. The name stays hidden until they're done.
   e.match = match;
-  e.openEyes = median(e.eyes);
-  e.blinkAt = performance.now();
-  setScanText('Now blink.');
+  e.base = { yaw: median(e.yaws), eyes: median(e.eyes), mouth: median(e.mouths) };
+  startChecks(e);
+}
+
+async function fetchChallenge() {
+  const res = await fetch('/api/challenge', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`challenge: HTTP ${res.status}`);
+  const c = await res.json();
+  const ok = Array.isArray(c.steps) && c.steps.length && c.steps.every((s) => s in MOVES)
+    && Array.isArray(c.flashes) && c.flashes.length && c.flashes.every((f) => f in FLASH_COLOURS);
+  if (!ok) throw new Error('challenge: unexpected response');
+  return c;
+}
+
+// Starts the active checks once the server's challenge is here. It's requested when sign-in starts,
+// so it normally is. Without one, sign-in fails rather than skipping the checks.
+function startChecks(e) {
+  if (e.challengeError) {
+    livenessFailed(e, "Couldn't start the liveness check.", 'The server did not respond. Try again.');
+    return;
+  }
+  if (!e.challenge) {
+    e.phase = 'waiting';
+    return;
+  }
+  if (flashCheck) startFlash(e);
+  else startChallenge(e);
+}
+
+const blocked = (e, why) => log(`Blocked sign-in as <b>${escapeHtml(e.match.person.name)}</b>: ${why}`);
+
+// The face being checked must stay in view, or someone could swap a photo for a real face (or the
+// other way round) while it's out of shot. Losing it for more than a moment starts sign-in over.
+function trackFace(e, faces) {
+  const face = faces.length === 1 && faces[0].embedding?.length && faces[0].mesh?.length >= 468 && faces[0].rotation?.angle
+    ? faces[0]
+    : null;
+  if (face) {
+    e.lostFrames = 0;
+    return face;
+  }
+  if (faces.length > 1 || ++e.lostFrames > LOST_FRAMES) {
+    openScan('identify');
+    setScanText(null, 'Keep just your face in view.', true);
+  }
+  return null;
+}
+
+const stillMatches = (e, face) => (scoreAll(face.embedding).get(e.match.person) || 0) >= threshold;
+
+// ----- screen flash -----
+
+// A face a little way from a bright screen is partly lit by it, so when the screen turns red the
+// face gets redder, and so on. Each colour's average face colour is reduced to chromaticity
+// (r, g, b as fractions of their sum, so brightness and exposure changes drop out) and compared
+// with the colours shown.
+const FLASH_COLOURS = { red: [1, 0, 0], green: [0, 1, 0], blue: [0, 0, 1] };
+const FLASH_CSS = { red: '#ff0000', green: '#00ff00', blue: '#0000ff' };
+const sampleCanvas = document.createElement('canvas');
+sampleCanvas.width = 16;
+sampleCanvas.height = 16;
+const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+
+function startFlash(e) {
+  e.phase = 'flash';
+  e.pointer = null;
+  e.flash = {
+    colours: e.challenge.flashes,
+    start: performance.now() + FLASH_LEAD_MS,
+    sums: e.challenge.flashes.map(() => [0, 0, 0, 0]), // r, g, b, samples
+  };
+  setScanText('Hold still…', 'The screen will change colour for a moment.');
+}
+
+// Detection frames during the flash: same face, still looking straight at the camera.
+function flashStep(e, faces) {
+  const face = trackFace(e, faces);
+  if (face && !lookingStraight(face.rotation.angle)) {
+    startFlash(e); // measure a still face, not a moving one
+    setScanText(null, 'Hold still and look at the camera.', true);
+  }
+}
+
+// Every animation frame during the flash: paint the current colour, sample the face, and analyse
+// once the sequence is over.
+function flashFrame(e, now) {
+  const f = e.flash;
+  const i = Math.floor((now - f.start) / FLASH_MS);
+  if (i >= f.colours.length) {
+    $('scanScreen').style.background = '';
+    analyseFlash(e);
+    return;
+  }
+  $('scanScreen').style.background = i >= 0 ? FLASH_CSS[f.colours[i]] : '';
+  if (i < 0 || !e.face || now - f.start - i * FLASH_MS < FLASH_SETTLE_MS) return;
+  // Inner face (cheeks, nose, mouth): skin rather than hair or background.
+  const [bx, by, bw, bh] = e.face.box;
+  sampleCtx.drawImage(video, bx + bw * 0.25, by + bh * 0.45, bw * 0.5, bh * 0.4, 0, 0, 16, 16);
+  const px = sampleCtx.getImageData(0, 0, 16, 16).data;
+  const sum = f.sums[i];
+  for (let p = 0; p < px.length; p += 4) {
+    sum[0] += px[p];
+    sum[1] += px[p + 1];
+    sum[2] += px[p + 2];
+  }
+  sum[3]++;
+}
+
+function analyseFlash(e) {
+  const f = e.flash;
+  if (f.sums.some((s) => s[3] < 2)) {
+    // Too few frames measured for some colour (face lost for a moment). Run it again.
+    if (++e.flashTries < FLASH_TRIES) {
+      startFlash(e);
+      return;
+    }
+    blocked(e, 'screen flash could not be measured');
+    livenessFailed(e, "Couldn't measure the screen flash.", 'Keep your face in the circle and try again.');
+    return;
+  }
+  const centre = (rows) => {
+    const mean = [0, 1, 2].map((k) => average(rows.map((r) => r[k])));
+    return rows.flatMap((r) => r.map((v, k) => v - mean[k]));
+  };
+  const seen = centre(f.sums.map(([r, g, b]) => [r, g, b].map((v) => v / (r + g + b || 1))));
+  const shown = centre(f.colours.map((c) => FLASH_COLOURS[c]));
+  const dot = seen.reduce((s, v, k) => s + v * shown[k], 0);
+  const seenSq = seen.reduce((s, v) => s + v * v, 0);
+  const shownSq = shown.reduce((s, v) => s + v * v, 0);
+  const corr = seenSq > 0 ? dot / Math.sqrt(seenSq * shownSq) : 0; // does the face follow the colours?
+  const shift = dot / shownSq;                                      // and by how much?
+  const detail = `follow ${corr.toFixed(2)} (need ${FLASH_MIN_CORR}), shift ${shift.toFixed(4)} (need ${FLASH_MIN_SHIFT})`;
+  console.info(`Screen flash: ${detail}`);
+  if (corr >= FLASH_MIN_CORR && shift >= FLASH_MIN_SHIFT) {
+    startChallenge(e);
+    return;
+  }
+  blocked(e, `face didn't reflect the screen flash (${detail})`);
+  livenessFailed(e, "Couldn't confirm a real face in front of the screen.", `Come a little closer to the screen and try again. Flash response ${corr.toFixed(2)}`);
+}
+
+// ----- random moves -----
+
+const MOVES = {
+  left: { prompt: '← Turn your head this way', ask: 'turn left' },
+  right: { prompt: 'Turn your head this way →', ask: 'turn right' },
+  blink: { prompt: 'Blink', ask: 'blink' },
+  mouth: { prompt: 'Open your mouth', ask: 'open your mouth' },
+};
+
+// How open the mouth is: lip gap over face height (forehead to chin).
+function mouthOpenness(face) {
+  const m = face.mesh;
+  if (!m || m.length < 468) return null;
+  return Math.abs(m[13][1] - m[14][1]) / Math.max(1e-6, Math.abs(m[10][1] - m[152][1]));
+}
+
+function startChallenge(e) {
+  e.phase = 'challenge';
+  e.step = 0;
+  beginStep(e);
+}
+
+function beginStep(e) {
+  e.stepAt = performance.now();
+  e.ready = false;
+  e.eyesClosed = false;
+  const move = e.challenge.steps[e.step];
+  if (!move) {
+    // All moves done: one last look straight at the camera, to confirm it's still the same face.
+    e.pointer = null;
+    setScanText('Now look back at the camera.');
+    return;
+  }
+  // Turns point the ring at the side to turn toward. The preview is mirrored, so screen-left is the
+  // person's own left.
+  e.pointer = move === 'left' ? { dir: Math.PI, reach: 1 } : move === 'right' ? { dir: 0, reach: 1 } : null;
+  setScanText(MOVES[move].prompt, `Move ${e.step + 1} of ${e.challenge.steps.length}`);
+}
+
+function challengeStep(e, faces) {
+  const move = e.challenge.steps[e.step]; // undefined on the final look back
+  const elapsed = performance.now() - e.stepAt;
+  if (elapsed > STEP_TIMEOUT_MS) {
+    const ask = move ? MOVES[move].ask : 'look back at the camera';
+    blocked(e, `didn't ${ask} in time`);
+    livenessFailed(e, 'That took too long.', `We asked you to ${ask}. Try again.`);
+    return;
+  }
+  const face = trackFace(e, faces);
+  if (!face) return;
+  const dx = face.rotation.angle.yaw - e.base.yaw; // + is the person's right (see comment above TICKS)
+  const eyes = eyeOpenness(face);
+  const mouth = mouthOpenness(face);
+  const pose = {
+    left: dx < -TURN_YAW,
+    right: dx > TURN_YAW,
+    mouth: mouth > e.base.mouth + MOUTH_OPEN,
+    eyesClosed: eyes < e.base.eyes * BLINK_CLOSED,
+    eyesOpen: eyes > e.base.eyes * BLINK_OPEN,
+  };
+
+  // Every move starts from facing the camera, so a move held over from the last step doesn't count.
+  // Facing the camera is also when the face embedding is reliable, so check it's the same person.
+  if (!e.ready) {
+    const neutral = Math.abs(dx) < TURN_NEUTRAL && mouth < e.base.mouth + MOUTH_NEUTRAL && pose.eyesOpen;
+    if (!neutral) return;
+    if (!stillMatches(e, face)) {
+      blocked(e, 'face changed during the moves');
+      openScan('identify');
+      return;
+    }
+    if (!move) {
+      welcome(e, e.match.person, e.match.similarity);
+      return;
+    }
+    e.ready = true;
+    return;
+  }
+
+  // A deliberate move other than the one asked for fails, so a video that cycles through every move
+  // can't pass by doing them all. Blinks are involuntary, so they never count as wrong.
+  const wrong = ['left', 'right', 'mouth'].find((m) => m !== move && pose[m]);
+  if (wrong) {
+    blocked(e, `asked to ${MOVES[move].ask}, saw ${MOVES[wrong].ask}`);
+    livenessFailed(e, "That wasn't the move we asked for.", 'Follow each instruction as it appears.');
+    return;
+  }
+  if (move === 'blink') {
+    if (elapsed > BLINK_HINT_MS) setScanText(null, 'Try a slow, full blink.');
+    if (!e.eyesClosed) {
+      e.eyesClosed = pose.eyesClosed;
+      return;
+    }
+    if (!pose.eyesOpen) return;
+  } else if (!pose[move]) {
+    return;
+  }
+  e.step++;
+  beginStep(e);
 }
 
 const average = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
@@ -555,41 +831,6 @@ function eyeOpenness(face) {
   if (!m || m.length < 468) return null;
   const ratio = (a, b, c, d) => Math.abs(m[a][1] - m[b][1]) / Math.max(1e-6, Math.abs(m[c][1] - m[d][1]));
   return (ratio(374, 386, 443, 450) + ratio(145, 159, 223, 230)) / 2;
-}
-
-// A blink is the eyes closing well below their usual openness for this person, then reopening.
-function blinkStep(e, faces) {
-  const elapsed = performance.now() - e.blinkAt;
-  if (elapsed > BLINK_TIMEOUT_MS) {
-    log(`Blocked sign-in as <b>${escapeHtml(e.match.person.name)}</b>: no blink`);
-    livenessFailed(e, "We didn't see you blink.", 'Look at the camera and blink when asked.');
-    return;
-  }
-  const face = faces.length === 1 && faces[0].embedding?.length ? faces[0] : null;
-  if (!face) {
-    // Someone could swap a photo for a real face while it's out of view, so don't carry on.
-    if (faces.length > 1 || ++e.lostFrames > BLINK_LOST_FRAMES) {
-      openScan('identify');
-      setScanText(null, 'Keep just your face in view.', true);
-    }
-    return;
-  }
-  e.lostFrames = 0;
-  setScanText(null, elapsed > BLINK_HINT_MS ? 'Try a slow, full blink.' : '');
-  const open = eyeOpenness(face);
-  if (open === null || !e.openEyes) return;
-  if (!e.eyesClosed) {
-    if (open < e.openEyes * BLINK_CLOSED) e.eyesClosed = true;
-    return;
-  }
-  if (open < e.openEyes * BLINK_OPEN) return;
-  // Eyes are open again. Check the face that blinked is the one that matched.
-  const { person, similarity } = e.match;
-  if ((scoreAll(face.embedding).get(person) || 0) >= threshold) {
-    welcome(e, person, similarity);
-  } else {
-    openScan('identify');
-  }
 }
 
 function livenessFailed(e, text, sub) {
@@ -830,10 +1071,14 @@ function renderScan(now) {
   }
   sctx.restore();
 
-  const signingIn = e.phase === 'identify' || e.phase === 'blink';
+  if (e.phase === 'flash') flashFrame(e, now);
+
+  const signingIn = ['identify', 'waiting', 'flash', 'challenge'].includes(e.phase);
   const rgb = signingIn ? '88, 166, 255' : e.tint === 'warn' ? '210, 153, 34' : '63, 185, 80';
-  // While waiting for a blink, the ring drains as a countdown.
-  const blinkLeft = e.phase === 'blink' ? Math.max(0, 1 - (now - e.blinkAt) / BLINK_TIMEOUT_MS) : 0;
+  // The ring fills while the screen flashes, and drains as a countdown for each move.
+  let ring = null;
+  if (e.phase === 'flash') ring = Math.max(0, (now - e.flash.start) / (FLASH_MS * e.flash.colours.length));
+  if (e.phase === 'challenge') ring = Math.max(0, 1 - (now - e.stepAt) / STEP_TIMEOUT_MS);
 
   if (e.phase === 'done') {
     // Dim the face, then a check mark (recognised / registered) or a question mark (unknown).
@@ -873,8 +1118,8 @@ function renderScan(now) {
       const near = Math.max(0, 1 - diff / 0.5) * Math.min(1, e.pointer.reach);
       len = tickLen * (1 + near);
     }
-    const litFor = e.phase === 'blink'
-      ? ((i - TOP_TICK + TICKS) % TICKS < blinkLeft * TICKS ? 1 : 0)
+    const litFor = ring !== null
+      ? ((i - TOP_TICK + TICKS) % TICKS < ring * TICKS ? 1 : 0)
       : e.lit[i] ? Math.min(1, (now - e.lit[i]) / 250) : 0;
     sctx.strokeStyle = litFor ? `rgba(${rgb}, ${0.4 + 0.6 * litFor})` : 'rgba(139, 148, 158, 0.45)';
     sctx.beginPath();
@@ -1042,6 +1287,12 @@ $('liveness').checked = livenessCheck;
 $('liveness').addEventListener('change', (ev) => {
   livenessCheck = ev.target.checked;
   store.set('faceid.liveness', livenessCheck);
+});
+
+$('flashCheck').checked = flashCheck;
+$('flashCheck').addEventListener('change', (ev) => {
+  flashCheck = ev.target.checked;
+  store.set('faceid.flash', flashCheck);
 });
 
 $('batchMode').checked = batch;
