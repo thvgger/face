@@ -564,12 +564,12 @@ function usableFace(e, faces, minScore) {
 }
 
 // With the fixed view, the circle shows the centre square of the camera image. The face counts as
-// in the circle when its centre is in the middle half of it.
+// in the circle when its centre is within 40% of the circle's radius of the middle.
 function inCircle(face) {
   const side = Math.min(video.videoWidth, video.videoHeight);
   const cx = face.box[0] + face.box[2] / 2;
   const cy = face.box[1] + face.box[3] / 2;
-  return Math.hypot(cx - video.videoWidth / 2, cy - video.videoHeight / 2) < side * 0.25;
+  return Math.hypot(cx - video.videoWidth / 2, cy - video.videoHeight / 2) < side * 0.2;
 }
 
 const lookingStraight = ({ yaw, pitch }) => Math.abs(yaw) <= BASELINE_MAX && Math.abs(pitch) <= BASELINE_MAX;
