@@ -196,6 +196,11 @@
     #scanSub { color: var(--muted); font-size: 14px; min-height: 1.45em; margin-top: 4px; }
     #scanSub.warn { color: var(--warn); }
     .scan-actions { justify-content: center; flex-wrap: wrap; margin-top: 18px; }
+    /* Keep text readable while the screen flashes a bright colour. */
+    .scan-screen.flashing .scan-title, .scan-screen.flashing #scanText, .scan-screen.flashing #scanSub {
+      color: #fff;
+      text-shadow: 0 1px 2px #000, 0 0 10px #000;
+    }
     .scan-actions button { padding: 9px 14px; }
   </style>
 </head>

@@ -700,11 +700,11 @@ function flashFrame(e, now) {
   const f = e.flash;
   const i = Math.floor((now - f.start) / FLASH_MS);
   if (i >= f.colours.length) {
-    $('scanScreen').style.background = '';
+    setFlashColour('');
     analyseFlash(e);
     return;
   }
-  $('scanScreen').style.background = i >= 0 ? FLASH_CSS[f.colours[i]] : '';
+  setFlashColour(i >= 0 ? FLASH_CSS[f.colours[i]] : '');
   if (i < 0 || !e.face || now - f.start - i * FLASH_MS < FLASH_SETTLE_MS) return;
   // Inner face (cheeks, nose, mouth): skin rather than hair or background.
   const [bx, by, bw, bh] = e.face.box;
