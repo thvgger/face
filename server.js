@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 // that to be tamper-proof, the frames have to be checked here too (see README).
 const CHALLENGE_MOVES = 3;
 const CHALLENGE_FLASHES = 5;
-const MOVES = ['left', 'right', 'blink', 'mouth'];
+const MOVES = ['left', 'right', 'mouth'];
 const COLOURS = ['red', 'green', 'blue'];
 
 // Random picks with no item repeating the one before it. crypto.randomInt is unpredictable.
@@ -25,11 +25,15 @@ function sequence(items, n) {
   return out;
 }
 
-function challenge() {
+// `allowed` is the moves turned on in Admin (?moves=left,right,mouth); unknown names are ignored.
+// With only one kind of move there's nothing to randomise, so it's asked for once.
+function challenge(allowed) {
+  const moves = MOVES.filter((m) => allowed.includes(m));
   let flashes;
   do flashes = sequence(COLOURS, CHALLENGE_FLASHES);
   while (new Set(flashes).size < COLOURS.length); // use every colour at least once
-  return { steps: sequence(MOVES, CHALLENGE_MOVES), flashes };
+  const steps = moves.length > 1 ? sequence(moves, CHALLENGE_MOVES) : moves;
+  return { steps, flashes };
 }
 
 const root = __dirname;
@@ -49,9 +53,11 @@ const mime = {
 };
 
 http.createServer((req, res) => {
+  let url;
   let pathname;
   try {
-    pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    url = new URL(req.url, 'http://localhost');
+    pathname = decodeURIComponent(url.pathname);
   } catch {
     res.writeHead(400).end();
     return;
@@ -61,8 +67,9 @@ http.createServer((req, res) => {
       res.writeHead(405, { Allow: 'GET' }).end();
       return;
     }
+    const allowed = (url.searchParams.get('moves') ?? MOVES.join(',')).split(',');
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(challenge()));
+    res.end(JSON.stringify(challenge(allowed)));
     return;
   }
   if (pathname === '/') pathname = '/index.html';

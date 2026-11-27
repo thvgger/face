@@ -50,11 +50,9 @@ const FLASH_MIN_CORR = 0.5;    // how closely the face's colour changes follow t
 const FLASH_MIN_SHIFT = 0.004; // ...and how big they must be, in chromaticity (r/(r+g+b) etc.)
 const FLASH_TRIES = 3;         // re-runs allowed when too few frames were measured
 const STEP_TIMEOUT_MS = 5000;  // time allowed for each move
-const BLINK_HINT_MS = 2500;    // after this, suggest a slower blink (low frame rates can miss fast ones)
-const BLINK_CLOSED = 0.5;      // eyes count as closed below this fraction of their open size...
-const BLINK_OPEN = 0.8;        // ...and open again above this
-const TURN_YAW = 0.25;         // radians from straight-on that count as a deliberate turn (~14°)
-const TURN_NEUTRAL = 0.12;     // ...and within this counts as facing the camera again
+const NOT_READY_HINT_MS = 1500; // still not facing the camera this long into a move: say so
+const TURN_YAW = 0.3;          // radians from straight-on that count as a deliberate turn (~17°)
+const TURN_NEUTRAL = 0.15;     // ...and within this counts as facing the camera again (~9°)
 const MOUTH_OPEN = 0.06;       // lip gap (fraction of face height) above normal that counts as open...
 const MOUTH_NEUTRAL = 0.03;    // ...and below this counts as closed again
 const LOST_FRAMES = 5;         // face out of view this long during the checks: start sign-in over
@@ -432,7 +430,6 @@ function openScan(mode, name = '') {
     step: 0,           // index into challenge.steps
     stepAt: 0,
     ready: false,      // seen facing the camera since this step began
-    eyesClosed: false,
     lostFrames: 0,
     glyph: '?',
     captureFrames: 0,
@@ -554,9 +551,7 @@ function identifyStep(e, faces) {
   e.real.push(face.real ?? 0); // a missing score counts as a fail, not a pass
   e.live.push(face.live ?? 0);
   e.yaws.push(face.rotation.angle.yaw);
-  const eyes = eyeOpenness(face);
   const mouth = mouthOpenness(face);
-  if (eyes !== null) e.eyes.push(eyes);
   if (mouth !== null) e.mouths.push(mouth);
   fillProgress(e, e.frames.length / IDENTIFY_FRAMES);
   if (e.frames.length < IDENTIFY_FRAMES) return;
@@ -725,7 +720,6 @@ function analyseFlash(e) {
 const MOVES = {
   left: { prompt: '← Turn your head this way', ask: 'turn left' },
   right: { prompt: 'Turn your head this way →', ask: 'turn right' },
-  blink: { prompt: 'Blink', ask: 'blink' },
   mouth: { prompt: 'Open your mouth', ask: 'open your mouth' },
 };
 
@@ -771,67 +765,50 @@ function challengeStep(e, faces) {
   const face = trackFace(e, faces);
   if (!face) return;
   const dx = face.rotation.angle.yaw - e.base.yaw; // + is the person's right (see comment above TICKS)
-  const eyes = eyeOpenness(face);
   const mouth = mouthOpenness(face);
   const pose = {
     left: dx < -TURN_YAW,
     right: dx > TURN_YAW,
     mouth: mouth > e.base.mouth + MOUTH_OPEN,
-    eyesClosed: eyes < e.base.eyes * BLINK_CLOSED,
-    eyesOpen: eyes > e.base.eyes * BLINK_OPEN,
   };
+  const resting = Math.abs(dx) < TURN_NEUTRAL && mouth < e.base.mouth + MOUTH_NEUTRAL;
 
-  // Every move starts from facing the camera, so a move held over from the last step doesn't count.
-  // Facing the camera is also when the face embedding is reliable, so check it's the same person.
-  if (!e.ready) {
-    const neutral = Math.abs(dx) < TURN_NEUTRAL && mouth < e.base.mouth + MOUTH_NEUTRAL && pose.eyesOpen;
-    if (!neutral) return;
-    if (!stillMatches(e, face)) {
+  if (!move) {
+    // Final look back. Straight-on is where the face embedding is reliable: it must still be them.
+    if (!resting || !lookingStraight(face.rotation.angle)) return;
+    if (stillMatches(e, face)) {
+      welcome(e, e.match.person, e.match.similarity);
+    } else {
       blocked(e, 'face changed during the moves');
       openScan('identify');
-      return;
     }
-    if (!move) {
-      welcome(e, e.match.person, e.match.similarity);
-      return;
-    }
-    e.ready = true;
     return;
   }
 
-  // A deliberate move other than the one asked for fails, so a video that cycles through every move
-  // can't pass by doing them all. Blinks are involuntary, so they never count as wrong.
+  // Each move starts from facing the camera with the mouth closed, so a move held over from the
+  // last step doesn't count (and doesn't look like a wrong move either).
+  if (!e.ready) {
+    e.ready = resting;
+    if (!resting && elapsed > NOT_READY_HINT_MS) setScanText(null, 'Face the camera first, then move.');
+    if (resting) setScanText(null, `Move ${e.step + 1} of ${e.challenge.steps.length}`);
+    return;
+  }
+
+  // A move other than the one asked for fails, so a video that cycles through every move can't
+  // pass by doing them all.
   const wrong = ['left', 'right', 'mouth'].find((m) => m !== move && pose[m]);
   if (wrong) {
     blocked(e, `asked to ${MOVES[move].ask}, saw ${MOVES[wrong].ask}`);
     livenessFailed(e, "That wasn't the move we asked for.", 'Follow each instruction as it appears.');
     return;
   }
-  if (move === 'blink') {
-    if (elapsed > BLINK_HINT_MS) setScanText(null, 'Try a slow, full blink.');
-    if (!e.eyesClosed) {
-      e.eyesClosed = pose.eyesClosed;
-      return;
-    }
-    if (!pose.eyesOpen) return;
-  } else if (!pose[move]) {
-    return;
-  }
+  if (!pose[move]) return;
   e.step++;
   beginStep(e);
 }
 
 const average = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
 const median = (xs) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] : 0);
-
-// How open the eyes are: eyelid gap over eye-region height, averaged over both eyes. These are the
-// face-mesh landmarks Human's own blink gesture uses.
-function eyeOpenness(face) {
-  const m = face.mesh;
-  if (!m || m.length < 468) return null;
-  const ratio = (a, b, c, d) => Math.abs(m[a][1] - m[b][1]) / Math.max(1e-6, Math.abs(m[c][1] - m[d][1]));
-  return (ratio(374, 386, 443, 450) + ratio(145, 159, 223, 230)) / 2;
-}
 
 function livenessFailed(e, text, sub) {
   finish(e, 'warn');
