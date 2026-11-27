@@ -35,13 +35,14 @@ const RESULT_TIMEOUT_MS = 15000; // result screens go back home on their own, ki
 const QUICK_SAMPLES = 5;       // quick registration: straight-on samples to keep
 const QUICK_EVERY = 3;         // ...one every few frames, so they aren't all the same frame
 const NEXT_PERSON_MS = 2000;   // batch mode: pause on the check mark before the next name
-// Sign-in liveness. Three checks, all passed before the name is shown:
-//  1. Passive: Human's anti-spoof ("real") and liveness ("live") models must pass on average.
+// Sign-in liveness. Up to three checks (each can be turned off in Admin), all passed before the
+// name is shown:
+//  1. Anti-spoof: Human's anti-spoof ("real") and liveness ("live") models must pass on average.
 //  2. Screen flash: the screen shows a random colour sequence and the face must pick up each colour.
 //     A face lit by the screen does; a video replayed on a phone, or a feed injected through a
 //     virtual camera, doesn't.
-//  3. Moves: a random sequence of turn left / turn right / blink / open mouth, chosen by the server.
-//     A pre-recorded video can't know the order.
+//  3. Moves: a random sequence of turn left / turn right / open mouth, chosen by the server.
+//     A pre-recorded video can't know the order. (Blinks were tried and dropped: too unreliable.)
 const LIVENESS_MIN = 0.5;      // minimum average real/live score over the identify frames
 const FLASH_MS = 500;          // per colour: 2 changes a second, under WCAG's 3-flashes-a-second limit
 const FLASH_LEAD_MS = 700;     // time to read "hold still" before the first colour
@@ -89,9 +90,23 @@ let people = store.get('faceid.people', []);
 let threshold = store.get('faceid.threshold', 0.5);
 let fullScan = store.get('faceid.fullScan', false); // two-pass head-roll circle instead of quick capture
 let batch = store.get('faceid.batch', true);         // after registering, go straight to the next name
-let livenessCheck = store.get('faceid.liveness', true); // anti-spoof + flash + moves before signing in
-let flashCheck = store.get('faceid.flash', true);       // the screen-flash part of it
+// Which sign-in liveness checks run (Admin → Sign-in checks). Settings from older versions carry over.
+const legacyOn = store.get('faceid.liveness', true) !== false;
+const checks = {
+  antispoof: legacyOn,
+  flash: legacyOn && store.get('faceid.flash', true) !== false,
+  moves: legacyOn,
+  turns: true,
+  mouth: true,
+  ...store.get('faceid.checks', {}),
+};
+let autoZoom = store.get('faceid.autoZoom', false); // circle follows the face, instead of a fixed view
 const registeredThisSession = [];
+
+const allowedMoves = () => (checks.moves
+  ? [...(checks.turns ? ['left', 'right'] : []), ...(checks.mouth ? ['mouth'] : [])]
+  : []);
+const needsChallenge = () => checks.flash || allowedMoves().length > 0;
 
 // Flattened view of every stored sample, rebuilt whenever `people` changes.
 let descriptors = [];
@@ -418,10 +433,9 @@ function openScan(mode, name = '') {
     quick: !fullScan,
     real: [],          // per-frame values while signing in: anti-spoof, liveness,
     live: [],
-    yaws: [],          // head yaw, eye openness and mouth openness (for this person's baseline)
-    eyes: [],
+    yaws: [],          // head yaw and mouth openness (for this person's baseline)
     mouths: [],
-    base: null,        // { yaw, eyes, mouth } when looking straight at the camera
+    base: null,        // { yaw, mouth } when looking straight at the camera
     match: null,       // who the face matched, kept hidden until every check passes
     challenge: null,   // { steps, flashes } from the server
     challengeError: false,
@@ -448,15 +462,15 @@ function openScan(mode, name = '') {
     doneAt: 0,
     timer: 0,
   };
-  if (mode === 'identify' && livenessCheck) {
+  if (mode === 'identify' && needsChallenge()) {
     // Fetched now so it's ready by the time the face is identified.
     const e = scan;
-    fetchChallenge().then((c) => { e.challenge = c; }, (err) => {
+    fetchChallenge(allowedMoves()).then((c) => { e.challenge = c; }, (err) => {
       e.challengeError = true;
       console.error(err);
     });
   }
-  $('scanScreen').style.background = '';
+  setFlashColour('');
   $('scanScreen').hidden = false;
   const size = Math.round(scanCanvas.getBoundingClientRect().width || 360) * (window.devicePixelRatio || 1);
   scanCanvas.width = size;
@@ -474,8 +488,15 @@ function closeScan(next) {
   clearTimeout(scan?.timer);
   scan = null;
   $('scanScreen').hidden = true;
-  $('scanScreen').style.background = '';
+  setFlashColour('');
   if (next) showScreen(next);
+}
+
+// Paints the whole scan screen in a flash colour ('' to clear). Text gets a shadow so it stays
+// readable on bright colours.
+function setFlashColour(css) {
+  $('scanScreen').style.background = css;
+  $('scanScreen').classList.toggle('flashing', !!css);
 }
 
 function setScanText(text, sub = '', warn = false) {
@@ -534,7 +555,21 @@ function usableFace(e, faces, minScore) {
     setScanText(null, 'Move closer.', true);
     return null;
   }
+  if (!autoZoom && !inCircle(face)) {
+    e.pointer = null;
+    setScanText(null, 'Move your face into the circle.', true);
+    return null;
+  }
   return face;
+}
+
+// With the fixed view, the circle shows the centre square of the camera image. The face counts as
+// in the circle when its centre is in the middle half of it.
+function inCircle(face) {
+  const side = Math.min(video.videoWidth, video.videoHeight);
+  const cx = face.box[0] + face.box[2] / 2;
+  const cy = face.box[1] + face.box[3] / 2;
+  return Math.hypot(cx - video.videoWidth / 2, cy - video.videoHeight / 2) < side * 0.25;
 }
 
 const lookingStraight = ({ yaw, pitch }) => Math.abs(yaw) <= BASELINE_MAX && Math.abs(pitch) <= BASELINE_MAX;
@@ -561,28 +596,26 @@ function identifyStep(e, faces) {
     notRecognised(e);
     return;
   }
-  if (!livenessCheck) {
-    welcome(e, match.person, match.similarity);
-    return;
-  }
-  const real = average(e.real);
-  const live = average(e.live);
-  if (real < LIVENESS_MIN || live < LIVENESS_MIN) {
-    log(`Blocked sign-in as <b>${escapeHtml(match.person.name)}</b>: looks like a photo or screen (real ${pct(real)}, live ${pct(live)})`);
-    livenessFailed(e, "This doesn't look like a live face.", `Photos and screens can't sign in. Anti-spoof ${pct(real)} · liveness ${pct(live)}`);
-    return;
-  }
-  // Passive checks passed: now the active ones. The name stays hidden until they're done.
   e.match = match;
-  e.base = { yaw: median(e.yaws), eyes: median(e.eyes), mouth: median(e.mouths) };
+  if (checks.antispoof) {
+    const real = average(e.real);
+    const live = average(e.live);
+    if (real < LIVENESS_MIN || live < LIVENESS_MIN) {
+      blocked(e, `looks like a photo or screen (real ${pct(real)}, live ${pct(live)})`);
+      livenessFailed(e, "This doesn't look like a live face.", `Photos and screens can't sign in. Anti-spoof ${pct(real)} · liveness ${pct(live)}`);
+      return;
+    }
+  }
+  // Now the active checks. The name stays hidden until they're done.
+  e.base = { yaw: median(e.yaws), mouth: median(e.mouths) };
   startChecks(e);
 }
 
-async function fetchChallenge() {
-  const res = await fetch('/api/challenge', { cache: 'no-store' });
+async function fetchChallenge(moves) {
+  const res = await fetch(`/api/challenge?moves=${moves.join(',')}`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`challenge: HTTP ${res.status}`);
   const c = await res.json();
-  const ok = Array.isArray(c.steps) && c.steps.length && c.steps.every((s) => s in MOVES)
+  const ok = Array.isArray(c.steps) && c.steps.every((s) => moves.includes(s))
     && Array.isArray(c.flashes) && c.flashes.length && c.flashes.every((f) => f in FLASH_COLOURS);
   if (!ok) throw new Error('challenge: unexpected response');
   return c;
@@ -591,6 +624,10 @@ async function fetchChallenge() {
 // Starts the active checks once the server's challenge is here. It's requested when sign-in starts,
 // so it normally is. Without one, sign-in fails rather than skipping the checks.
 function startChecks(e) {
+  if (!needsChallenge()) {
+    welcome(e, e.match.person, e.match.similarity);
+    return;
+  }
   if (e.challengeError) {
     livenessFailed(e, "Couldn't start the liveness check.", 'The server did not respond. Try again.');
     return;
@@ -599,7 +636,7 @@ function startChecks(e) {
     e.phase = 'waiting';
     return;
   }
-  if (flashCheck) startFlash(e);
+  if (checks.flash) startFlash(e);
   else startChallenge(e);
 }
 
@@ -731,6 +768,10 @@ function mouthOpenness(face) {
 }
 
 function startChallenge(e) {
+  if (!e.challenge.steps.length || !allowedMoves().length) {
+    welcome(e, e.match.person, e.match.similarity); // moves are turned off
+    return;
+  }
   e.phase = 'challenge';
   e.step = 0;
   beginStep(e);
@@ -739,7 +780,6 @@ function startChallenge(e) {
 function beginStep(e) {
   e.stepAt = performance.now();
   e.ready = false;
-  e.eyesClosed = false;
   const move = e.challenge.steps[e.step];
   if (!move) {
     // All moves done: one last look straight at the camera, to confirm it's still the same face.
@@ -1020,8 +1060,9 @@ function renderScan(now) {
   const tickLen = S * 0.04;
   sctx.clearRect(0, 0, S, S);
 
-  // Video, cropped around the face and mirrored, inside the circle. The crop eases toward the
-  // face so the circle feels steady rather than jumping with every detection.
+  // Video, mirrored, inside the circle. By default it's a fixed view of the centre of the camera
+  // image and the person moves into it. With auto-zoom, the crop follows the face instead, easing
+  // toward it so the circle feels steady rather than jumping with every detection.
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   sctx.save();
@@ -1030,7 +1071,13 @@ function renderScan(now) {
   sctx.clip();
   sctx.fillStyle = '#000';
   sctx.fillRect(0, 0, S, S);
-  if (vw && vh) {
+  if (vw && vh && !autoZoom) {
+    const side = Math.min(vw, vh);
+    const k = (radius * 2) / side;
+    sctx.translate(c, c);
+    sctx.scale(-1, 1);
+    sctx.drawImage(video, (-vw / 2) * k, (-vh / 2) * k, vw * k, vh * k);
+  } else if (vw && vh) {
     const target = e.face
       ? { x: e.face.box[0] + e.face.box[2] / 2, y: e.face.box[1] + e.face.box[3] / 2, size: Math.max(e.face.box[2], e.face.box[3]) * 1.9 }
       : (e.focus ?? { x: vw / 2, y: vh / 2, size: Math.min(vw, vh) * 0.8 });
@@ -1261,17 +1308,31 @@ $('fullScan').addEventListener('change', (ev) => {
   store.set('faceid.fullScan', fullScan);
 });
 
-$('liveness').checked = livenessCheck;
-$('liveness').addEventListener('change', (ev) => {
-  livenessCheck = ev.target.checked;
-  store.set('faceid.liveness', livenessCheck);
+$('autoZoom').checked = autoZoom;
+$('autoZoom').addEventListener('change', (ev) => {
+  autoZoom = ev.target.checked;
+  store.set('faceid.autoZoom', autoZoom);
 });
 
-$('flashCheck').checked = flashCheck;
-$('flashCheck').addEventListener('change', (ev) => {
-  flashCheck = ev.target.checked;
-  store.set('faceid.flash', flashCheck);
-});
+// Sign-in checks: one checkbox per entry in `checks`, named check-<key>.
+function syncChecks() {
+  for (const key of ['turns', 'mouth']) $(`check-${key}`).disabled = !checks.moves;
+  const on = [checks.antispoof && 'anti-spoof', checks.flash && 'screen flash', allowedMoves().length && 'random moves'].filter(Boolean);
+  $('checksSummary').textContent = on.length
+    ? `Sign-in runs: ${on.join(', ')}.`
+    : 'All checks are off: anyone whose face matches signs in, including from a photo.';
+  $('checksSummary').className = on.length ? 'hint' : 'hint warn';
+}
+for (const key of Object.keys(checks)) {
+  const box = $(`check-${key}`);
+  box.checked = checks[key];
+  box.addEventListener('change', () => {
+    checks[key] = box.checked;
+    store.set('faceid.checks', checks);
+    syncChecks();
+  });
+}
+syncChecks();
 
 $('batchMode').checked = batch;
 $('batchMode').addEventListener('change', (ev) => {

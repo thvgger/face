@@ -175,6 +175,9 @@
     .log time { font-variant-numeric: tabular-nums; margin-right: 6px; }
     input[type=range] { flex: 1; }
     label.check { display: flex; gap: 6px; align-items: center; margin-top: 8px; color: var(--muted); }
+    label.check:has(input:disabled) { opacity: .5; }
+    .sub-checks { padding-left: 22px; }
+    .hint.warn { color: var(--warn); }
 
     /* ---------- full-screen circle scan ---------- */
     .scan-screen {
@@ -275,6 +278,18 @@
           </div>
 
           <div class="card">
+            <h2>Sign-in checks</h2>
+            <label class="check"><input type="checkbox" id="check-antispoof"> Anti-spoof model (rejects most photos)</label>
+            <label class="check"><input type="checkbox" id="check-flash"> Screen colour flash (turn off if a bright room makes it fail)</label>
+            <label class="check"><input type="checkbox" id="check-moves"> Random moves</label>
+            <div class="sub-checks">
+              <label class="check"><input type="checkbox" id="check-turns"> Turn head left / right</label>
+              <label class="check"><input type="checkbox" id="check-mouth"> Open mouth</label>
+            </div>
+            <p class="hint" id="checksSummary"></p>
+          </div>
+
+          <div class="card">
             <h2>Settings</h2>
             <div class="row">
               <span>Match threshold</span>
@@ -283,8 +298,7 @@
             </div>
             <p class="hint">Higher = stricter (fewer false matches, more "Unknown").</p>
             <label class="check"><input type="checkbox" id="showLiveness" checked> Show liveness / anti-spoof scores</label>
-        <label class="check"><input type="checkbox" id="liveness"> Liveness check when signing in (anti-spoof + random moves)</label>
-        <label class="check"><input type="checkbox" id="flashCheck"> Include the screen colour flash (turn off if a bright room makes it fail)</label>
+        <label class="check"><input type="checkbox" id="autoZoom"> Zoom the scan circle onto the face (off: fixed view, people centre themselves)</label>
         <label class="check"><input type="checkbox" id="fullScan"> Full circle scan when registering (slower; helps the live view recognise turned heads)</label>
           </div>
 
